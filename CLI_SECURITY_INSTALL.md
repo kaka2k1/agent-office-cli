@@ -1,66 +1,109 @@
-# Agent Office CLI — Cross-Platform Secure Install & Usage (Windows & Linux)
+# Agent Office CLI (`agent_office_cli`)
 
-## 1. Quick Start via `npx` (Zero `postinstall` Scripts, Zero npm Dependencies)
+Security-first local LLM coding agent CLI for **Windows & Linux**, powered by the deterministic **`E4_LEAN`** harness (SHA-256 verification receipts, transactional `compile()`-checked Python edits, lean tool schemas, pre-dispatch Safeguard, and fail-closed OS sandboxing).
 
-### Linux / macOS (Recommended: `bwrap` OS sandbox enabled by default)
+---
+
+## 1. Cài đặt & Chạy nhanh (Quick Start)
+
+### Chạy trực tiếp qua `npx` (không cần cài trước, an toàn 0 `postinstall` script)
 ```bash
-# Install bubblewrap once (Ubuntu/Debian) for fail-closed OS sandboxing:
-sudo apt-get update && sudo apt-get install -y bubblewrap
-
-# Run pinned version safely (works even with --ignore-scripts!):
+# Kiểm tra môi trường, Python, sandbox & phiên bản:
 npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.2 doctor
-npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.2 --repo . "Fix failing unit tests"
+
+# Mở giao diện coding agent tương tác (REPL):
+npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.2
+
+# Hoặc chạy nhanh 1 tác vụ trực tiếp trên repo hiện tại:
+npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.2 --repo . "/auto Fix failing unit tests"
 ```
 
-### Windows (PowerShell / CMD)
-- **Best security (recommended for untrusted repos):** Run inside **WSL2 (Ubuntu)** with `bubblewrap`, or inside **Docker**:
-  ```powershell
-  docker run --rm -it --cap-drop=ALL --security-opt=no-new-privileges `
-    -v "${PWD}:/workspace" -w /workspace `
-    -e AO_OLLAMA_URL=http://host.docker.internal:11434 `
-    python:3.12-slim bash -lc "pip install -q git+https://github.com/kaka2k1/agent-office-cli.git@v0.1.2 && agent_office_cli --sandbox off --repo /workspace 'Fix tests'"
-  ```
-- **Windows native (trusted repos only):**
-  ```powershell
-  npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.2 doctor
-  npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.2 --repo . --permission-mode default "Fix failing tests"
-  ```
-
-### Global Install (so `agent_office_cli` works directly from any terminal)
+### Cài Global (để gõ thẳng lệnh `agent_office_cli` ở bất kỳ đâu)
 ```bash
 npm install -g --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.2
 agent_office_cli --version
 agent_office_cli doctor
 ```
 
----
-
-## 2. Built-in Slash Commands (agy-style REPL & One-Shot)
-
-Run `agent_office_cli` (or `agent_office_cli --interactive`) to open the interactive coding REPL, or pass a slash command directly:
-
-- `/auto [task]` — Autonomous mode (`acceptEdits` + `E4_LEAN` auto-commit + transactional compile-checked edits)
-- `/plan [task]` — Plan-first read-only mode before editing files
-- `/goal <task>` — Extra-thorough goal mode (`mode=high`, `max_loops>=8`)
-- `/boost [task]` — Deep thinking mode (`mode=xhigh`)
-- `/grill-me [topic]` — Design-interview mode (clarify edge cases & trade-offs before coding)
-- `/mode <low|medium|high|xhigh>`, `/sandbox <bwrap|auto|off>`, `/status`, `/compact`, `/clear`, `/new`, `/doctor`, `/update`, `/help`
-
-## 3. Automatic Update Notifications & SHA-256 Verified Self-Update
-
-- Every time you run `agent_office_cli`, it checks GitHub Releases at most once every 12 hours (non-blocking, 2s timeout, skipped on `--json`, disabled via `AO_CLI_NO_UPDATE_CHECK=1`).
-- When a new release is published, `agent_office_cli` notifies you automatically:
+### Lưu ý riêng theo hệ điều hành
+- **Linux / macOS (Khuyến nghị):** Cài `bubblewrap` một lần để bật OS sandbox fail-closed mặc định (`AO_CLI_SANDBOX=bwrap`):
+  ```bash
+  sudo apt-get update && sudo apt-get install -y bubblewrap
   ```
-  [agent_office_cli] New version available: v0.2.0 (current: v0.1.2).
-  Run `agent_office_cli update` or `npx --yes github:kaka2k1/agent-office-cli#v0.2.0`.
-  ```
-- Running **`agent_office_cli update`** downloads both the release `.whl` and **`SHA256SUMS.txt`**, verifies the **SHA-256 digest** before installing, and **aborts immediately** on any checksum mismatch.
+- **Windows (PowerShell / CMD):**
+  - *An toàn nhất cho repo lạ:* Chạy trong **WSL2 (Ubuntu + `bubblewrap`)** hoặc **Docker**:
+    ```powershell
+    docker run --rm -it --cap-drop=ALL --security-opt=no-new-privileges `
+      -v "${PWD}:/workspace" -w /workspace `
+      -e AO_OLLAMA_URL=http://host.docker.internal:11434 `
+      python:3.12-slim bash -lc "pip install -q git+https://github.com/kaka2k1/agent-office-cli.git@v0.1.2 && agent_office_cli --sandbox off --repo /workspace '/auto Fix tests'"
+    ```
+  - *Windows native (chỉ nên dùng cho repo tin cậy của bạn):* Cần Python 3.10+ (`winget install astral-sh.uv` hoặc Python từ python.org), chạy trực tiếp bằng `npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.2`.
 
 ---
 
-## 3. Security Architecture (Anti-Supply-Chain & Anti-Prompt-Injection)
+## 2. Kết nối Model LLM (Ollama / llama-server / Gateway)
 
-1. **Zero npm dependencies & zero `postinstall` scripts:** Immune to npm install-time malware; safe with `--ignore-scripts`.
-2. **Isolated Python Runtime:** Installs into `~/.agent-office/runtime/v<VERSION>/venv/` without touching system Python.
-3. **Fail-Closed Sandbox (Linux):** Defaults to `AO_CLI_SANDBOX=bwrap` (workspace-confined, no arbitrary filesystem escape).
-4. **Pre-Dispatch Safeguard + Transactional `compile()` Edit + E4_LEAN Harness:** Blocks prompt-injection/secret-exfiltration attempts before LLM inference, validates Python compilation in memory before touching disk, and enforces SHA-256 verification receipts.
+Mặc định CLI kết nối tới **Ollama** tại `http://127.0.0.1:11434`. Bạn có thể trỏ tới server local hoặc remote bằng biến môi trường:
+
+```bash
+# Linux / macOS:
+export AO_OLLAMA_URL="http://127.0.0.1:11434"
+export AO_CLI_LOCKED_MODEL="qwen3:30b-a3b"   # hoặc model bất kỳ bạn đã pull trong Ollama
+agent_office_cli --repo .
+
+# Windows PowerShell:
+$env:AO_OLLAMA_URL="http://127.0.0.1:11434"
+$env:AO_CLI_LOCKED_MODEL="qwen3:30b-a3b"
+agent_office_cli --repo .
+```
+
+Hoặc dùng gateway nội bộ có xác thực tài khoản:
+```bash
+agent_office_cli login
+agent_office_cli whoami
+```
+
+---
+
+## 3. Bộ Slash Commands kiểu `agy` (chạy trong REPL hoặc lệnh đơn)
+
+Gõ `agent_office_cli` (hoặc `agent_office_cli --interactive`) để vào chế độ tương tác, rồi dùng các lệnh sau:
+
+| Lệnh | Chức năng |
+|---|---|
+| `/auto [task]` | Bật chế độ tự động (`permission=acceptEdits` + `E4_LEAN` auto-commit + `TxEdit`), tự sửa & kiểm thử |
+| `/plan [task]` | Bật chế độ lập kế hoạch trước (`permission=plan`), chỉ đọc & lập kế hoạch chi tiết trước khi sửa file |
+| `/goal <task>` | Chế độ mục tiêu chạy sâu (`mode=high`, `max_loops>=8`) tới khi hoàn tất & pass test |
+| `/boost [task]` | Chế độ suy luận sâu tối đa (`mode=xhigh`) cho bài toán phức tạp |
+| `/grill-me [topic]` | Phỏng vấn ngược làm rõ yêu cầu, điều kiện biên & trade-off thiết kế (read-only) |
+| `/mode <low\|medium\|high\|xhigh>` | Đổi độ sâu suy luận ngay trong phiên |
+| `/sandbox <bwrap\|auto\|off>` | Xem hoặc đổi chế độ sandbox |
+| `/status` | Xem nhanh `version`, `mode`, `permission`, `sandbox`, `E4_LEAN`, `session`, `repo` |
+| `/compact` | Nén lịch sử hội thoại ở lượt kế tiếp để tiết kiệm context |
+| `/clear` hoặc `/new` | Tạo phiên mới sạch lịch sử |
+| `/doctor` | Kiểm tra Python, `uv`, `bwrap`/Docker/WSL2, LLM endpoint và phiên bản mới |
+| `/update [--check]` | Kiểm tra hoặc tự cập nhật bản mới (có xác minh `SHA256SUMS.txt`) |
+| `/memory` · `/agents` · `/permissions` · `/hooks` | Xem bộ nhớ dự án (`AGENTS.md`/`CLAUDE.md`), sub-agent và quyền |
+| `/like`, `/dislike [tag]`, `/correct <text>` | Ghi nhận phản hồi chất lượng phiên làm việc |
+| `/help` · `/quit` | Xem danh sách lệnh / thoát |
+
+---
+
+## 4. Tự động thông báo & Cập nhật phiên bản (SHA-256 Verified)
+
+- Mỗi khi bạn chạy `agent_office_cli`, CLI tự kiểm tra bản mới trên GitHub Releases (cache 12 giờ, timeout 2s không làm chậm, tắt bằng `AO_CLI_NO_UPDATE_CHECK=1`).
+- Khi có bản mới, CLI hiện thông báo và bạn chỉ cần chạy:
+  ```bash
+  agent_office_cli update
+  ```
+- Trình cập nhật tải cả `.whl` lẫn **`SHA256SUMS.txt`**, kiểm tra khớp mã băm **SHA-256** rồi mới nâng cấp venv cô lập (`~/.agent-office/runtime/`). Nếu sai hash sẽ hủy ngay lập tức.
+
+---
+
+## 5. Kiến trúc Bảo mật (Chống tấn công Supply-Chain & Prompt Injection)
+
+1. **Zero npm dependencies & Zero `postinstall` scripts:** Miễn nhiễm với mã độc cài đặt npm; chạy an toàn với `--ignore-scripts`.
+2. **Isolated Python Runtime:** Cài gói Python vào `~/.agent-office/runtime/v<VERSION>/venv/` hoàn toàn tách biệt với Python hệ thống.
+3. **Fail-Closed OS Sandbox:** Trên Linux mặc định bắt buộc `bwrap` (`AO_CLI_SANDBOX=bwrap`); trên Windows native hiển thị cảnh báo và khuyên dùng WSL2/Docker cho repo không tin cậy.
+4. **Pre-Dispatch Safeguard + Transactional `compile()` Edit:** Chặn prompt injection & lộ bí mật trước khi gọi LLM, kiểm biên dịch Python trong RAM trước khi ghi xuống đĩa để không bao giờ làm hỏng file nguồn.
