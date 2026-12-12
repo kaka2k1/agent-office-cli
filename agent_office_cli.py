@@ -988,6 +988,78 @@ def _run_auth_command(cmd: str, argv: list[str]) -> int:
         return 130
 
 
+class _CliSpinner:
+    """Live Braille spinner + current step label + elapsed timer on stderr (TTY only)."""
+
+    _FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+    def __init__(self, initial: str = "Đang kết nối model & phân tích yêu cầu...", enabled: bool = True) -> None:
+        self._enabled = bool(enabled and sys.stderr.isatty())
+        self._step = initial
+        self._t0 = 0.0
+        self._stop = None
+        self._thread = None
+
+    @staticmethod
+    def _format_step(raw: str) -> str:
+        s = " ".join(str(raw or "").split())
+        if not s:
+            return "Đang xử lý..."
+        low = s.lower()
+        if "list_files" in low or "find_files" in low:
+            return f"Đang duyệt cấu trúc dự án ({s[:60]})"
+        if "read_file" in low:
+            return f"Đang đọc file ({s[:60]})"
+        if "search" in low or "grep" in low or "rg" in low:
+            return f"Đang tìm kiếm trong mã nguồn ({s[:60]})"
+        if "edit" in low or "write_file" in low:
+            return f"Đang chỉnh sửa mã nguồn ({s[:60]})"
+        if "run_command" in low or "pytest" in low or "verify" in low:
+            return f"Đang chạy kiểm thử / xác minh ({s[:60]})"
+        return s[:84]
+
+    def update(self, msg: str) -> None:
+        self._step = self._format_step(msg)
+
+    def start(self) -> None:
+        if not self._enabled:
+            return
+        import threading
+        import time
+
+        self._t0 = time.monotonic()
+        self._stop = threading.Event()
+
+        def _loop() -> None:
+            i = 0
+            while not self._stop.is_set():
+                elapsed = time.monotonic() - self._t0
+                frame = self._FRAMES[i % len(self._FRAMES)]
+                line = f"\r\x1b[2K\x1b[36m{frame}\x1b[0m [{elapsed:4.1f}s] {self._step}"
+                try:
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
+                except Exception:
+                    break
+                i += 1
+                self._stop.wait(0.1)
+
+        self._thread = threading.Thread(target=_loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if not self._enabled or self._stop is None:
+            return
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=0.5)
+        try:
+            sys.stderr.write("\r\x1b[2K")
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+
 def _require_login_or_exit() -> int | None:
     from orchestrator.cli_auth import load_credentials, login_required
     if login_required() and not load_credentials():
@@ -1085,6 +1157,7 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "output_format", None) == "json":
             args.json = True
         stream_json = getattr(args, "output_format", None) == "stream-json"
+        spinner: _CliSpinner | None = None
         if stream_json:
             def trace_cb(msg: str) -> None:   # one JSON event per harness step on stdout (headless consumers)
                 print(json.dumps({"type": "step", "message": msg}, ensure_ascii=False), flush=True)
@@ -1092,7 +1165,15 @@ def main(argv: list[str] | None = None) -> int:
                               "mode": args.mode, "model": args.model, "permission_mode": args.permission_mode},
                              ensure_ascii=False), flush=True)
         else:
-            trace_cb = (lambda msg: print(msg, file=sys.stderr, flush=True)) if args.trace else None
+            use_spinner = not getattr(args, "json", False) and os.environ.get("AO_CLI_NO_SPINNER", "") != "1"
+            spinner = _CliSpinner("Đang kết nối model & phân tích yêu cầu...", enabled=use_spinner)
+            spinner.start()
+
+            def trace_cb(msg: str) -> None:
+                if spinner is not None:
+                    spinner.update(msg)
+                if args.trace:
+                    print(f"\r\x1b[2K{msg}", file=sys.stderr, flush=True)
         from orchestrator.cli_model import ModelMaintenanceError, check_maintenance
         maint_msg = check_maintenance()
         if maint_msg:
@@ -1154,6 +1235,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             result = runner.run(task, attachments=attachments)
     except Exception as exc:  # noqa: BLE001
+        if spinner is not None:
+            spinner.stop()
         from orchestrator.cli_model import ModelMaintenanceError
         if isinstance(exc, ModelMaintenanceError):
             if getattr(args, "json", False):
@@ -1166,6 +1249,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"Lỗi: {exc}", file=sys.stderr)
         return 2
+    finally:
+        if spinner is not None:
+            spinner.stop()
 
     if getattr(args, "output_format", None) == "stream-json":
         print(json.dumps({"type": "result", "subtype": "success" if result.ok else "error", **result.to_dict()},

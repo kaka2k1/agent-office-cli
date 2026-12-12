@@ -85,6 +85,75 @@ def check_maintenance() -> str | None:
     return None
 
 
+_CTX_LIMIT_RE = re.compile(
+    r"(?:available\s+context\s+size|maximum\s+context\s+length|context\s+window)[^0-9]*(\d{3,7})",
+    re.I,
+)
+
+
+def _extract_ctx_limit(exc: Exception) -> int | None:
+    """Return server context limit (tokens) if exc is an HTTP 400 context-overflow error."""
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code != 400:
+        return None
+    body = ""
+    try:
+        body = exc.response.text or ""
+    except Exception:
+        pass
+    m = _CTX_LIMIT_RE.search(body)
+    if m:
+        return int(m.group(1))
+    if "exceeds" in body.lower() and "context" in body.lower():
+        return 16384
+    return None
+
+
+def _trim_messages_for_ctx(messages: list[dict], avail_tokens: int, num_predict: int, tools: list[dict]) -> list[dict]:
+    """Deterministically trim messages to fit inside ``avail_tokens`` (preserving system head + latest user turn)."""
+    tool_tokens = estimate_tokens(json.dumps(tools or [], ensure_ascii=False))
+    # Reserve room for tool schemas, output tokens, and tokenizer overhead (~3 chars/token for Vietnamese/code)
+    budget_tokens = max(1500, avail_tokens - min(num_predict, avail_tokens // 4) - tool_tokens - 1024)
+    budget_chars = max(3600, int(budget_tokens * 2.6))
+
+    sys_msgs = [dict(m) for m in messages if m.get("role") == "system"]
+    other = [dict(m) for m in messages if m.get("role") != "system"]
+    if not other:
+        other = sys_msgs[-1:]
+        sys_msgs = sys_msgs[:-1]
+
+    # Cap system prompt to at most 45% of budget
+    sys_budget = int(budget_chars * 0.45)
+    trimmed_sys: list[dict] = []
+    used_sys = 0
+    for m in sys_msgs:
+        c = str(m.get("content") or "")
+        rem = max(0, sys_budget - used_sys)
+        if rem <= 200:
+            break
+        if len(c) > rem:
+            m["content"] = c[: rem - 80] + "\n...[đã rút gọn ngữ cảnh để khớp context window của model]..."
+        used_sys += len(str(m.get("content") or ""))
+        trimmed_sys.append(m)
+
+    # Keep newest non-system messages within remaining budget
+    rem_budget = max(1200, budget_chars - used_sys)
+    kept_rev: list[dict] = []
+    used_other = 0
+    for m in reversed(other):
+        c = str(m.get("content") or "")
+        if used_other + len(c) <= rem_budget:
+            kept_rev.append(m)
+            used_other += len(c)
+        elif not kept_rev:
+            # Always keep the latest user message, trimmed if needed
+            m["content"] = c[: max(600, rem_budget - 80)] + "\n...[rút gọn]..."
+            kept_rev.append(m)
+            break
+        else:
+            break
+    return trimmed_sys + list(reversed(kept_rev))
+
+
 def _is_maintenance_failure(exc: Exception, status: int | None) -> bool:
     if status in (502, 503, 504):
         return True
@@ -342,8 +411,10 @@ class ModelAdapter:
         maint_msg = check_maintenance()
         if maint_msg:
             raise ModelMaintenanceError(maint_msg, status=503, attempts=0)
-        url, payload, headers = self._request(messages, tools, cfg)
+        cur_messages = messages
+        url, payload, headers = self._request(cur_messages, tools, cfg)
         attempts = 0
+        ctx_trimmed = False
         t0 = time.monotonic()
         while True:
             attempts += 1
@@ -351,6 +422,12 @@ class ModelAdapter:
                 raw = self.transport(url, payload, headers)
                 break
             except Exception as exc:  # noqa: BLE001 - classified below
+                ctx_limit = _extract_ctx_limit(exc) if not ctx_trimmed else None
+                if ctx_limit is not None:
+                    ctx_trimmed = True
+                    cur_messages = _trim_messages_for_ctx(cur_messages, ctx_limit, self.num_predict, tools)
+                    url, payload, headers = self._request(cur_messages, tools, cfg)
+                    continue
                 transient, status = _transient(exc)
                 if not transient or attempts > self.retries:
                     usage = CallUsage(self.provider, self.model_id, round((time.monotonic() - t0) * 1000, 1),

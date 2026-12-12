@@ -171,6 +171,33 @@ def test_model_adapter_maintenance_mode_and_busy_fallback(monkeypatch):
         adapter2([{"role": "user", "content": "hi"}], [], _Cfg())
     assert "bảo trì" in str(exc2.value)
 
+    # 3. HTTP 400 context-overflow -> automatically trims oversized prompt and retries cleanly
+    import httpx as _httpx
+
+    seen_lens: list[int] = []
+
+    def _ctx_overflow_then_ok(url, payload, headers):
+        total = sum(len(str(m.get("content") or "")) for m in payload.get("messages") or [])
+        seen_lens.append(total)
+        if len(seen_lens) == 1:
+            req = _httpx.Request("POST", url)
+            resp = _httpx.Response(
+                400,
+                text='{"error": "request (25543 tokens) exceeds the available context size (16384 tokens)"}',
+                request=req,
+            )
+            raise _httpx.HTTPStatusError("400", request=req, response=resp)
+        return {"message": {"role": "assistant", "content": "Đã đọc xong dự án."}, "done_reason": "stop"}
+
+    adapter3 = ModelAdapter("qwen4-unsloth:35b-a3b-iq4xs", transport=_ctx_overflow_then_ok, retries=0, sleep=lambda _: None)
+    huge_msgs = [
+        {"role": "system", "content": "S" * 60000},
+        {"role": "user", "content": "Bạn kiểm tra đọc dự án này cho tôi"},
+    ]
+    out = adapter3(huge_msgs, [], _Cfg())
+    assert out["message"]["content"] == "Đã đọc xong dự án."
+    assert len(seen_lens) == 2 and seen_lens[1] < seen_lens[0]
+
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
