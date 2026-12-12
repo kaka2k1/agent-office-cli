@@ -4,23 +4,26 @@
 /**
  * Security-first cross-platform (Windows & Linux/macOS) npx launcher for Agent Office CLI.
  *
- * Supply-chain & runtime security invariants:
+ * Security invariants:
  *   1. ZERO third-party npm dependencies and ZERO postinstall scripts (safe with `npx --ignore-scripts`).
- *   2. Installs the bundled Python CLI into an isolated per-version venv (~/.agent-office/runtime/vX.Y.Z/).
- *   3. Enforces fail-closed `bwrap` sandbox on Linux by default; warns & enforces approval guard on native Windows.
- *   4. Supports `agent_office_cli --version`, `agent_office_cli doctor`, and SHA-256 verified `agent_office_cli update`.
+ *   2. Pre-install User/Password Auth Gate: when AO_CLI_AUTH_URL (or AO_CLI_REQUIRE_LOGIN=1) is set,
+ *      verifies username + password against the Admin Auth Server BEFORE creating the venv or installing!
+ *   3. Installs the bundled Python CLI into an isolated per-version venv (~/.agent-office/runtime/vX.Y.Z/).
+ *   4. Enforces fail-closed `bwrap` sandbox on Linux by default; warns on native Windows.
  */
 
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const readline = require("readline");
 const { spawnSync } = require("child_process");
 
 const PKG_ROOT = path.resolve(__dirname, "..");
 const PKG = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, "package.json"), "utf8"));
-const VERSION = PKG.version || "0.1.0";
+const VERSION = PKG.version || "0.1.3";
 const IS_WIN = process.platform === "win32";
 const STATE_HOME = process.env.AO_CLI_HOME || path.join(os.homedir(), ".agent-office");
+const SESSION_FILE = path.join(STATE_HOME, "cli_session.json");
 const RUNTIME_DIR = path.join(STATE_HOME, "runtime", `v${VERSION}`);
 const VENV_DIR = path.join(RUNTIME_DIR, "venv");
 const READY_MARKER = path.join(RUNTIME_DIR, ".ready");
@@ -58,8 +61,126 @@ function findHostPython() {
   return null;
 }
 
+function loadSavedSession() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(SESSION_FILE, "utf8"));
+    if (raw && raw.authUrl && raw.username && raw.token) return raw;
+  } catch (_) {}
+  return null;
+}
+
+function saveSession(authUrl, username, token) {
+  fs.mkdirSync(STATE_HOME, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(
+    SESSION_FILE,
+    JSON.stringify({ authUrl: authUrl.replace(/\/+$/, ""), username, token, savedAt: new Date().toISOString() }, null, 2) + "\n",
+    { mode: 0o600 }
+  );
+  try { fs.chmodSync(SESSION_FILE, 0o600); } catch (_) {}
+}
+
+function promptLine(question, hidden = false) {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stderr, terminal: true });
+    if (!hidden) {
+      rl.question(question, (ans) => { rl.close(); resolve(ans.trim()); });
+      return;
+    }
+    rl._writeToOutput = function (str) {
+      if (str.startsWith(question)) rl.output.write(question);
+    };
+    rl.question(question, (ans) => {
+      rl.output.write("\n");
+      rl.close();
+      resolve(ans);
+    });
+  });
+}
+
+async function verifySessionToken(authUrl, token) {
+  try {
+    const res = await fetch(`${authUrl.replace(/\/+$/, "")}/v1/cli-auth/verify`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (_) {
+    return null;
+  }
+}
+
+async function ensureInstallAuth() {
+  const envUrl = (process.env.AO_CLI_AUTH_URL || "").trim().replace(/\/+$/, "");
+  const requireLogin = process.env.AO_CLI_REQUIRE_LOGIN === "1" || Boolean(envUrl);
+  if (!requireLogin) return;
+
+  const saved = loadSavedSession();
+  const authUrl = envUrl || (saved && saved.authUrl) || "";
+
+  if (saved && authUrl && saved.authUrl === authUrl) {
+    const ok = await verifySessionToken(authUrl, saved.token);
+    if (ok && ok.ok) return;
+    console.error("[agent_office_cli] Phiên đăng nhập đã hết hạn hoặc bị Admin thu hồi. Vui lòng đăng nhập lại.");
+  }
+
+  let targetUrl = authUrl;
+  let username = (process.env.AO_CLI_AUTH_USER || "").trim();
+  let password = process.env.AO_CLI_AUTH_PASS || "";
+
+  if (!targetUrl && process.stdin.isTTY) {
+    targetUrl = (await promptLine("Auth Server URL (vd: http://127.0.0.1:8787): ")).replace(/\/+$/, "");
+  }
+  if (!targetUrl) {
+    console.error("[agent_office_cli] Bắt buộc đăng nhập để cài đặt/chạy. Hãy thiết lập AO_CLI_AUTH_URL.");
+    process.exit(3);
+  }
+  if (!username) {
+    if (!process.stdin.isTTY) {
+      console.error("[agent_office_cli] Thiếu AO_CLI_AUTH_USER / AO_CLI_AUTH_PASS trong chế độ non-interactive.");
+      process.exit(3);
+    }
+    username = await promptLine("Username: ");
+  }
+  if (!password) {
+    if (!process.stdin.isTTY) {
+      console.error("[agent_office_cli] Thiếu AO_CLI_AUTH_PASS trong chế độ non-interactive.");
+      process.exit(3);
+    }
+    password = await promptLine("Password: ", true);
+  }
+
+  let resp;
+  try {
+    resp = await fetch(`${targetUrl}/v1/cli-auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username,
+        password,
+        platform: `${process.platform}-${process.arch}`,
+        cli_version: VERSION,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch (err) {
+    console.error(`[agent_office_cli] Không kết nối được Auth Server (${targetUrl}): ${err.message}`);
+    process.exit(3);
+  }
+
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.token) {
+    console.error(`[agent_office_cli] Đăng nhập thất bại (${resp.status}): ${data.detail || "Sai tài khoản/mật khẩu hoặc đã bị khóa."}`);
+    console.error("[agent_office_cli] Đã hủy cài đặt.");
+    process.exit(3);
+  }
+
+  saveSession(targetUrl, data.username || username, data.token);
+  console.error(`[agent_office_cli] Đăng nhập thành công: ${data.username || username} (${targetUrl}).`);
+}
+
 function ensureRuntime() {
-  // Developer / local repo override: allow using an existing venv directly
   if (process.env.AO_CLI_PYTHON && fs.existsSync(process.env.AO_CLI_PYTHON)) {
     return process.env.AO_CLI_PYTHON;
   }
@@ -113,34 +234,40 @@ function ensureRuntime() {
 
 function buildSafeEnv() {
   const env = { ...process.env };
-  // Default to winning E4_LEAN coding harness when invoked via the user-facing CLI
   env.AO_CLI_E4_PROTOCOL = env.AO_CLI_E4_PROTOCOL || "1";
   env.AO_CLI_LEAN_TOOLS = env.AO_CLI_LEAN_TOOLS || "1";
   env.AO_CLI_TX_EDIT = env.AO_CLI_TX_EDIT || "1";
   env.AO_CLI_SUCCESS_REPEAT_GUARD = env.AO_CLI_SUCCESS_REPEAT_GUARD || "1";
   env.AO_CLI_LENGTH_FINISH_HYGIENE = env.AO_CLI_LENGTH_FINISH_HYGIENE || "1";
-
   if (!IS_WIN) {
-    // Linux/macOS: fail-closed bubblewrap sandbox by default
     env.AO_CLI_SANDBOX = env.AO_CLI_SANDBOX || "bwrap";
   } else {
-    // Native Windows has no bwrap: warn loudly and keep safer approval mode unless explicitly overridden
     env.AO_CLI_WINDOWS_NATIVE_GUARD = "1";
-    if (!env.AO_CLI_SANDBOX) {
-      env.AO_CLI_SANDBOX = "off";
-    }
+    if (!env.AO_CLI_SANDBOX) env.AO_CLI_SANDBOX = "off";
   }
   return env;
 }
 
-function main() {
+async function main() {
   const args = process.argv.slice(2);
 
-  // Fast-path --version without booting Python venv
   if (args.length === 1 && (args[0] === "-V" || args[0] === "--version")) {
     console.log(`agent_office_cli ${VERSION} (npx wrapper)`);
     process.exit(0);
   }
+  if (args[0] === "auth-logout") {
+    try { fs.unlinkSync(SESSION_FILE); } catch (_) {}
+    console.log("Đã đăng xuất phiên cài đặt CLI.");
+    process.exit(0);
+  }
+  if (args[0] === "auth-status") {
+    const s = loadSavedSession();
+    console.log(s ? `Logged in as ${s.username} @ ${s.authUrl}` : "Chưa đăng nhập.");
+    process.exit(0);
+  }
+
+  // Enforce pre-install user/password login gate BEFORE creating venv or installing!
+  await ensureInstallAuth();
 
   if (IS_WIN && args[0] !== "doctor" && args[0] !== "update" && !args.includes("--json")) {
     console.error(
@@ -164,4 +291,7 @@ function main() {
   process.exit(child.status == null ? 1 : child.status);
 }
 
-main();
+main().catch((err) => {
+  console.error(`[agent_office_cli] Fatal error: ${err.message}`);
+  process.exit(1);
+});

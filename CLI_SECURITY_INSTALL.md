@@ -9,18 +9,18 @@ Security-first local LLM coding agent CLI for **Windows & Linux**, powered by th
 ### Chạy trực tiếp qua `npx` (không cần cài trước, an toàn 0 `postinstall` script)
 ```bash
 # Kiểm tra môi trường, Python, sandbox & phiên bản:
-npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.2 doctor
+npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.3 doctor
 
 # Mở giao diện coding agent tương tác (REPL):
-npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.2
+npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.3
 
 # Hoặc chạy nhanh 1 tác vụ trực tiếp trên repo hiện tại:
-npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.2 --repo . "/auto Fix failing unit tests"
+npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.3 --repo . "/auto Fix failing unit tests"
 ```
 
 ### Cài Global (để gõ thẳng lệnh `agent_office_cli` ở bất kỳ đâu)
 ```bash
-npm install -g --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.2
+npm install -g --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.3
 agent_office_cli --version
 agent_office_cli doctor
 ```
@@ -36,13 +36,52 @@ agent_office_cli doctor
     docker run --rm -it --cap-drop=ALL --security-opt=no-new-privileges `
       -v "${PWD}:/workspace" -w /workspace `
       -e AO_OLLAMA_URL=http://host.docker.internal:11434 `
-      python:3.12-slim bash -lc "pip install -q git+https://github.com/kaka2k1/agent-office-cli.git@v0.1.2 && agent_office_cli --sandbox off --repo /workspace '/auto Fix tests'"
+      python:3.12-slim bash -lc "pip install -q git+https://github.com/kaka2k1/agent-office-cli.git@v0.1.3 && agent_office_cli --sandbox off --repo /workspace '/auto Fix tests'"
     ```
-  - *Windows native (chỉ nên dùng cho repo tin cậy của bạn):* Cần Python 3.10+ (`winget install astral-sh.uv` hoặc Python từ python.org), chạy trực tiếp bằng `npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.2`.
+  - *Windows native (chỉ nên dùng cho repo tin cậy của bạn):* Cần Python 3.10+ (`winget install astral-sh.uv` hoặc Python từ python.org), chạy trực tiếp bằng `npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.3`.
 
 ---
 
-## 2. Kết nối Model LLM (Ollama / llama-server / Gateway)
+## 2. Đăng nhập User/Password trước khi cài đặt & Web Admin UI
+
+Bạn có thể yêu cầu **bắt buộc đăng nhập Username + Password trước khi CLI tạo venv/cài đặt**, và quản trị toàn bộ tài khoản qua giao diện web tích hợp sẵn (`/admin/cli-users`).
+
+### 2.1. Khởi chạy Server Xác thực & Giao diện Web Admin (cho người quản trị)
+```bash
+# Linux / macOS:
+export AO_ADMIN_USER="admin"
+export AO_ADMIN_PASS="MatKhauAdminManh!2026"
+python3 -m orchestrator.cli_users_admin --host 0.0.0.0 --port 8787
+```
+Mở trình duyệt tại **`http://<server-ip>:8787/admin/cli-users`** để:
+- Tạo tài khoản mới (có nút **Random pass** tạo mật khẩu mạnh).
+- Khóa / Mở khóa tài khoản (khóa sẽ lập tức thu hồi mọi token đang hoạt động).
+- Đổi mật khẩu, thu hồi token, xóa tài khoản.
+- Xem nhật ký đăng nhập / cài đặt (`Audit Log`: thời gian, user, trạng thái OK/FAIL, IP, phiên bản CLI).
+
+*(Mật khẩu người dùng được băm bằng `scrypt` + salt ngẫu nhiên 16-byte; token lưu dạng SHA-256 trong SQLite quyền `0600`.)*
+
+### 2.2. Cài đặt & Chạy CLI với cổng đăng nhập bắt buộc (cho người dùng)
+```bash
+# Linux / macOS:
+export AO_CLI_AUTH_URL="http://<server-ip>:8787"
+npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.3 doctor
+
+# Windows PowerShell:
+$env:AO_CLI_AUTH_URL="http://<server-ip>:8787"
+npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.3 doctor
+```
+- CLI sẽ yêu cầu nhập `Username` và `Password` (ẩn ký tự) **trước khi tạo venv hay cài bất kỳ gói Python nào**.
+- Sai mật khẩu hoặc tài khoản bị Admin khóa -> thoát ngay với mã lỗi `3` và không cài gì vào máy.
+- Đăng nhập thành công -> lưu phiên tại `~/.agent-office/cli_session.json` (quyền `0600`). Kiểm tra hoặc đăng xuất bằng:
+  ```bash
+  agent_office_cli auth-status
+  agent_office_cli auth-logout
+  ```
+
+---
+
+## 3. Kết nối Model LLM (Ollama / llama-server / Gateway)
 
 Mặc định CLI kết nối tới **Ollama** tại `http://127.0.0.1:11434`. Bạn có thể trỏ tới server local hoặc remote bằng biến môi trường:
 
@@ -66,7 +105,7 @@ agent_office_cli whoami
 
 ---
 
-## 3. Bộ Slash Commands kiểu `agy` (chạy trong REPL hoặc lệnh đơn)
+## 4. Bộ Slash Commands kiểu `agy` (chạy trong REPL hoặc lệnh đơn)
 
 Gõ `agent_office_cli` (hoặc `agent_office_cli --interactive`) để vào chế độ tương tác, rồi dùng các lệnh sau:
 
@@ -90,7 +129,7 @@ Gõ `agent_office_cli` (hoặc `agent_office_cli --interactive`) để vào ch�
 
 ---
 
-## 4. Tự động thông báo & Cập nhật phiên bản (SHA-256 Verified)
+## 5. Tự động thông báo & Cập nhật phiên bản (SHA-256 Verified)
 
 - Mỗi khi bạn chạy `agent_office_cli`, CLI tự kiểm tra bản mới trên GitHub Releases (cache 12 giờ, timeout 2s không làm chậm, tắt bằng `AO_CLI_NO_UPDATE_CHECK=1`).
 - Khi có bản mới, CLI hiện thông báo và bạn chỉ cần chạy:
@@ -101,7 +140,7 @@ Gõ `agent_office_cli` (hoặc `agent_office_cli --interactive`) để vào ch�
 
 ---
 
-## 5. Kiến trúc Bảo mật (Chống tấn công Supply-Chain & Prompt Injection)
+## 6. Kiến trúc Bảo mật (Chống tấn công Supply-Chain & Prompt Injection)
 
 1. **Zero npm dependencies & Zero `postinstall` scripts:** Miễn nhiễm với mã độc cài đặt npm; chạy an toàn với `--ignore-scripts`.
 2. **Isolated Python Runtime:** Cài gói Python vào `~/.agent-office/runtime/v<VERSION>/venv/` hoàn toàn tách biệt với Python hệ thống.
