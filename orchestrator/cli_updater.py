@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-CLI_VERSION = "0.1.3"
+CLI_VERSION = "0.1.4"
 DEFAULT_REPO = os.environ.get("AO_CLI_UPDATE_REPO", "kaka2k1/agent-office-cli").strip() or "kaka2k1/agent-office-cli"
 CACHE_TTL_S = 12 * 3600
 
@@ -220,6 +220,25 @@ def run_doctor_command() -> int:
         print(f"bubblewrap (bwrap)       : {bwrap or 'MISSING (install bubblewrap for OS sandbox!)'}")
         print(f"Docker available         : {docker or 'no'}")
     print(f"LLM endpoint             : {ollama_url}")
+    llm_state = "MAINTENANCE / OFFLINE — Model đang bảo trì, vui lòng chờ"
+    try:
+        from .cli_model import check_maintenance
+        m_msg = check_maintenance()
+        if m_msg:
+            llm_state = f"MAINTENANCE — {m_msg}"
+        else:
+            for probe in ("/health", "/api/tags"):
+                try:
+                    req = urllib.request.Request(f"{ollama_url.rstrip('/')}{probe}", headers={"User-Agent": f"agent-office-cli/{CLI_VERSION}"})
+                    with urllib.request.urlopen(req, timeout=2.0) as resp:
+                        if 200 <= resp.status < 300:
+                            llm_state = f"ONLINE (ready via {probe})"
+                            break
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    print(f"LLM status               : {llm_state}")
     info = check_for_update(force=True)
     if info:
         print(f"Update status            : v{info['version']} available (run `agent_office_cli update`)")

@@ -23,6 +23,7 @@ const PKG = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, "package.json"), "utf
 const VERSION = PKG.version || "0.1.3";
 const IS_WIN = process.platform === "win32";
 const STATE_HOME = process.env.AO_CLI_HOME || path.join(os.homedir(), ".agent-office");
+const CONFIG_FILE = path.join(STATE_HOME, "config.json");
 const SESSION_FILE = path.join(STATE_HOME, "cli_session.json");
 const RUNTIME_DIR = path.join(STATE_HOME, "runtime", `v${VERSION}`);
 const VENV_DIR = path.join(RUNTIME_DIR, "venv");
@@ -232,18 +233,31 @@ function ensureRuntime() {
   return py;
 }
 
+function loadUserConfig() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8"));
+    return raw && typeof raw === "object" ? raw : {};
+  } catch (_) {
+    return {};
+  }
+}
+
 function buildSafeEnv() {
+  const cfg = loadUserConfig();
   const env = { ...process.env };
+  if (!env.AO_OLLAMA_URL && cfg.ollamaUrl) env.AO_OLLAMA_URL = String(cfg.ollamaUrl);
+  if (!env.AO_CLI_LOCKED_MODEL && cfg.model) env.AO_CLI_LOCKED_MODEL = String(cfg.model);
+  if (!env.AO_CLI_AUTH_URL && cfg.authUrl) env.AO_CLI_AUTH_URL = String(cfg.authUrl);
   env.AO_CLI_E4_PROTOCOL = env.AO_CLI_E4_PROTOCOL || "1";
   env.AO_CLI_LEAN_TOOLS = env.AO_CLI_LEAN_TOOLS || "1";
   env.AO_CLI_TX_EDIT = env.AO_CLI_TX_EDIT || "1";
   env.AO_CLI_SUCCESS_REPEAT_GUARD = env.AO_CLI_SUCCESS_REPEAT_GUARD || "1";
   env.AO_CLI_LENGTH_FINISH_HYGIENE = env.AO_CLI_LENGTH_FINISH_HYGIENE || "1";
   if (!IS_WIN) {
-    env.AO_CLI_SANDBOX = env.AO_CLI_SANDBOX || "bwrap";
+    env.AO_CLI_SANDBOX = env.AO_CLI_SANDBOX || cfg.sandbox || "bwrap";
   } else {
     env.AO_CLI_WINDOWS_NATIVE_GUARD = "1";
-    if (!env.AO_CLI_SANDBOX) env.AO_CLI_SANDBOX = "off";
+    if (!env.AO_CLI_SANDBOX) env.AO_CLI_SANDBOX = cfg.sandbox || "off";
   }
   return env;
 }

@@ -128,6 +128,49 @@ def test_admin_ui_and_cli_auth_api(tmp_path: Path, monkeypatch):
     audit = client.get("/api/cli-admin/audit").json()["audit"]
     assert len(audit) >= 3
 
+    # Maintenance toggle API + public status endpoint
+    assert client.get("/v1/cli-auth/status").json()["maintenance"] is False
+    r = client.post("/api/cli-admin/maintenance", json={"enabled": True, "message": "GPU đang fine-tune, vui lòng chờ"})
+    assert r.status_code == 200 and r.json()["maintenance"] is True
+    st = client.get("/v1/cli-auth/status").json()
+    assert st["maintenance"] is True and "fine-tune" in st["message"]
+    r = client.post("/api/cli-admin/maintenance", json={"enabled": False})
+    assert r.status_code == 200 and r.json()["maintenance"] is False
+
+
+def test_model_adapter_maintenance_mode_and_busy_fallback(monkeypatch):
+    from orchestrator.cli_model import ModelAdapter, ModelMaintenanceError
+
+    class _Cfg:
+        temperature = 0.0
+        think = False
+
+    # 1. Explicit env maintenance flag raises ModelMaintenanceError immediately (0 calls)
+    monkeypatch.setenv("AO_CLI_MAINTENANCE", "1")
+    monkeypatch.setenv("AO_CLI_MAINTENANCE_MSG", "Model đang bảo trì (GPU đang fine-tune), vui lòng chờ.")
+    called = {"n": 0}
+
+    def _transport(url, payload, headers):
+        called["n"] += 1
+        return {}
+
+    adapter = ModelAdapter("qwen4-unsloth:35b-a3b-iq4xs", transport=_transport, retries=0, sleep=lambda _: None)
+    with pytest.raises(ModelMaintenanceError) as exc_info:
+        adapter([{"role": "user", "content": "hi"}], [], _Cfg())
+    assert "bảo trì" in str(exc_info.value)
+    assert called["n"] == 0
+
+    # 2. ConnectionRefused / GPU busy when server is stopped for fine-tuning -> ModelMaintenanceError
+    monkeypatch.delenv("AO_CLI_MAINTENANCE", raising=False)
+
+    def _down(url, payload, headers):
+        raise ConnectionRefusedError("Connection refused")
+
+    adapter2 = ModelAdapter("qwen4-unsloth:35b-a3b-iq4xs", transport=_down, retries=0, sleep=lambda _: None)
+    with pytest.raises(ModelMaintenanceError) as exc2:
+        adapter2([{"role": "user", "content": "hi"}], [], _Cfg())
+    assert "bảo trì" in str(exc2.value)
+
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:

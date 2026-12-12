@@ -36,6 +36,11 @@ _FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
 _TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
 
 
+DEFAULT_MAINTENANCE_MSG = (
+    "Model đang bảo trì (hoặc GPU đang bận xử lý tác vụ khác như fine-tune), vui lòng chờ và thử lại sau."
+)
+
+
 class ModelCallError(RuntimeError):
     """Raised when a model call fails permanently or after the retry budget."""
 
@@ -43,6 +48,52 @@ class ModelCallError(RuntimeError):
         super().__init__(message)
         self.status = status
         self.attempts = attempts
+
+
+class ModelMaintenanceError(ModelCallError):
+    """Raised when the LLM backend is in maintenance mode or busy (e.g. GPU fine-tuning)."""
+
+
+def _maintenance_status_url() -> str:
+    env_url = (os.environ.get("AO_CLI_AUTH_URL") or "").strip().rstrip("/")
+    if env_url:
+        return env_url
+    try:
+        from pathlib import Path
+        home = Path(os.environ.get("AO_CLI_HOME") or (Path.home() / ".agent-office"))
+        raw = json.loads((home / "cli_session.json").read_text(encoding="utf-8"))
+        return str(raw.get("authUrl") or "").strip().rstrip("/")
+    except Exception:
+        return ""
+
+
+def check_maintenance() -> str | None:
+    """Return a user-facing maintenance message if maintenance mode is active, else None."""
+    if os.environ.get("AO_CLI_MAINTENANCE", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return os.environ.get("AO_CLI_MAINTENANCE_MSG", "").strip() or DEFAULT_MAINTENANCE_MSG
+    auth_url = _maintenance_status_url()
+    if auth_url:
+        try:
+            with httpx.Client(timeout=1.5) as client:
+                r = client.get(f"{auth_url}/v1/cli-auth/status")
+                if r.status_code == 200:
+                    data = r.json()
+                    if data.get("maintenance"):
+                        return str(data.get("message") or "").strip() or DEFAULT_MAINTENANCE_MSG
+        except Exception:
+            pass
+    return None
+
+
+def _is_maintenance_failure(exc: Exception, status: int | None) -> bool:
+    if status in (502, 503, 504):
+        return True
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError, ConnectionError, TimeoutError)):
+        return True
+    msg = str(exc).lower()
+    if any(k in msg for k in ("maintenance", "bảo trì", "loading model", "model is busy", "server is busy")):
+        return True
+    return False
 
 
 def _env_float(name: str, default: float) -> float:
@@ -288,6 +339,9 @@ class ModelAdapter:
 
     # ------------------------------------------------------------------ call
     def __call__(self, messages: list[dict], tools: list[dict], cfg: Any) -> dict:
+        maint_msg = check_maintenance()
+        if maint_msg:
+            raise ModelMaintenanceError(maint_msg, status=503, attempts=0)
         url, payload, headers = self._request(messages, tools, cfg)
         attempts = 0
         t0 = time.monotonic()
@@ -302,6 +356,10 @@ class ModelAdapter:
                     usage = CallUsage(self.provider, self.model_id, round((time.monotonic() - t0) * 1000, 1),
                                       retries=attempts - 1, error=f"{type(exc).__name__}: {str(exc)[:160]}")
                     self.ledger.add(usage)
+                    if _is_maintenance_failure(exc, status):
+                        raise ModelMaintenanceError(
+                            DEFAULT_MAINTENANCE_MSG, status=status or 503, attempts=attempts
+                        ) from exc
                     kind = "lỗi tạm thời, đã hết số lần thử" if transient else "lỗi không thử lại"
                     raise ModelCallError(f"{kind} ({status or type(exc).__name__}) sau {attempts} lần gọi",
                                          status=status, attempts=attempts) from exc

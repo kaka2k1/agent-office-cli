@@ -895,7 +895,7 @@ def _run_interactive(args: argparse.Namespace) -> int:
         if args.backend != "native" and not follow_up:
             nested.extend(["--backend", args.backend])
         code = main([*nested, line])
-        if code and code != 1:
+        if code and code not in (1, 75):
             print(f"Task exited with code {code}.", file=sys.stderr)
 
         if os.environ.get("AO_CLI_FEEDBACK_PROMPT", "").strip().lower() in {"1", "true", "yes"}:
@@ -1150,6 +1150,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             result = runner.run(task, attachments=attachments)
     except Exception as exc:  # noqa: BLE001
+        from orchestrator.cli_model import ModelMaintenanceError
+        if isinstance(exc, ModelMaintenanceError):
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "maintenance": True, "exit_code": 75, "error": str(exc)}, ensure_ascii=False))
+            else:
+                print(f"[Bảo trì] {exc}", file=sys.stderr)
+            return 75
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "exit_code": 2, "error": str(exc)}, ensure_ascii=False))
         else:

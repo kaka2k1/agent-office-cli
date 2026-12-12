@@ -100,6 +100,10 @@ class CliUserStore:
                     ip TEXT NOT NULL DEFAULT '',
                     detail TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS cli_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 """
             )
         try:
@@ -232,6 +236,25 @@ class CliUserStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_maintenance(self) -> dict[str, Any]:
+        with self._conn() as con:
+            rows = dict(con.execute("SELECT key, value FROM cli_settings WHERE key IN ('maintenance_enabled','maintenance_message')").fetchall())
+        enabled = rows.get("maintenance_enabled", "0") == "1"
+        msg = rows.get("maintenance_message") or "Model đang bảo trì (GPU đang fine-tune / xử lý tác vụ khác), vui lòng chờ và thử lại sau."
+        return {"maintenance": enabled, "message": msg}
+
+    def set_maintenance(self, enabled: bool, message: str = "") -> dict[str, Any]:
+        msg = (message or "").strip() or "Model đang bảo trì (GPU đang fine-tune / xử lý tác vụ khác), vui lòng chờ và thử lại sau."
+        with self._conn() as con:
+            con.execute("INSERT OR REPLACE INTO cli_settings(key, value) VALUES ('maintenance_enabled', ?)", ("1" if enabled else "0",))
+            con.execute("INSERT OR REPLACE INTO cli_settings(key, value) VALUES ('maintenance_message', ?)", (msg[:300],))
+        return {"maintenance": enabled, "message": msg[:300]}
+
+
+class MaintenanceReq(BaseModel):
+    enabled: bool
+    message: str = ""
+
 
 class LoginReq(BaseModel):
     username: str = Field(..., min_length=1, max_length=80)
@@ -324,6 +347,21 @@ _ADMIN_HTML = r"""<!doctype html>
 
   <div id="appBox" class="hidden">
     <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div>
+          <h3 style="margin:0 0 4px">Trạng thái Model GPU (Bảo trì / Fine-tune)</h3>
+          <div style="font-size:13px;color:var(--muted)">Khi bật bảo trì (ví dụ đang fine-tune trên 2x GPU), mọi CLI sẽ thông báo <i>"Model đang bảo trì, vui lòng chờ"</i>.</div>
+        </div>
+        <span id="maintBadge" class="pill ok">Hoạt động</span>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <input id="maintMsg" style="flex:1;min-width:260px" placeholder="Thông báo bảo trì gửi tới CLI...">
+        <button id="btnMaintOn" class="warn" onclick="setMaint(true)">Bật Bảo trì</button>
+        <button id="btnMaintOff" class="sec" onclick="setMaint(false)">Tắt Bảo trì</button>
+      </div>
+    </div>
+
+    <div class="card">
       <h3 style="margin-top:0">Tạo tài khoản mới cho người dùng CLI</h3>
       <div class="row">
         <input id="uName" placeholder="username (vd: dev01)">
@@ -362,7 +400,7 @@ _ADMIN_HTML = r"""<!doctype html>
 <script>
 const originUrl = location.origin;
 document.getElementById('installCmd').textContent =
-  `AO_CLI_AUTH_URL=${originUrl} npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.3 doctor`;
+  `AO_CLI_AUTH_URL=${originUrl} npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.4 doctor`;
 
 function fmtTs(t) { return t ? new Date(t * 1000).toLocaleString('vi-VN') : '—'; }
 function genPass() {
@@ -433,13 +471,22 @@ async function delUser(u) {
   await api(`/api/cli-admin/users/${encodeURIComponent(u)}`, { method: 'DELETE' });
   await loadAll();
 }
+async function setMaint(enabled) {
+  const message = document.getElementById('maintMsg').value.trim();
+  await api('/api/cli-admin/maintenance', { method: 'POST', body: JSON.stringify({ enabled, message }) });
+  await loadAll();
+}
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 async function loadAll() {
   try {
-    const [uRes, aRes] = await Promise.all([api('/api/cli-admin/users'), api('/api/cli-admin/audit')]);
+    const [uRes, aRes, mRes] = await Promise.all([api('/api/cli-admin/users'), api('/api/cli-admin/audit'), api('/v1/cli-auth/status')]);
     showApp(true);
+    const mb = document.getElementById('maintBadge');
+    mb.className = 'pill ' + (mRes.maintenance ? 'off' : 'ok');
+    mb.textContent = mRes.maintenance ? 'ĐANG BẢO TRÌ' : 'Hoạt động';
+    if (!document.getElementById('maintMsg').value) document.getElementById('maintMsg').value = mRes.message || '';
     document.getElementById('usersTb').innerHTML = (uRes.users || []).map(u => `
       <tr>
         <td><b>${esc(u.username)}</b></td>
@@ -565,6 +612,17 @@ def build_cli_users_router(store: CliUserStore) -> APIRouter:
             raise HTTPException(404, "Không tìm thấy tài khoản.")
         store.log_audit(username, "admin_delete", True, detail=f"by={admin}")
         return {"ok": True}
+
+    @router.get("/v1/cli-auth/status")
+    def cli_status():
+        return JSONResponse({"ok": True, **store.get_maintenance()}, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/cli-admin/maintenance")
+    def admin_maintenance(body: MaintenanceReq, request: Request):
+        admin = _require_admin(request)
+        st = store.set_maintenance(body.enabled, body.message)
+        store.log_audit(admin, "admin_maintenance", True, detail=f"enabled={body.enabled}")
+        return {"ok": True, **st}
 
     @router.get("/api/cli-admin/audit")
     def admin_audit(request: Request):
