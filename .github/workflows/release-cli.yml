@@ -46,7 +46,11 @@ jobs:
           generate_release_notes: true
 
       - name: Optional npm publish with OIDC provenance
-        if: ${{ secrets.NPM_TOKEN != '' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --provenance --access public
+        run: |
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            npm publish --provenance --access public
+          else
+            echo "NPM_TOKEN not configured; skipping npm publish (GitHub Release is live)."
+          fi
