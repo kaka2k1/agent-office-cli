@@ -1203,16 +1203,17 @@ def _prepare_tier1_request(
 
 
 def _tier1_error_payload(spec: dict, exc: Exception) -> dict:
+    from .cli_model import DEFAULT_MAINTENANCE_MSG, _is_maintenance_failure
+
     chosen_model = spec["model"]
     t0 = spec["t0"]
     vision_notes = spec["vision_notes"]
     latency_ms = round((time.monotonic() - t0) * 1000, 1)
-    is_timeout = isinstance(exc, (httpx.TimeoutException, TimeoutError))
-    msg = (
-        "Hệ thống AI đang bận hoặc nạp model hơi lâu (hết thời gian chờ). Bạn vui lòng nhấn Gửi lại sau vài giây."
-        if is_timeout
-        else f"Không gọi được model trả lời trực tiếp ({type(exc).__name__}). Vui lòng kiểm tra Ollama hoặc thử lại sau."
-    )
+    status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+    if _is_maintenance_failure(exc, status):
+        msg = f"[Bảo trì] {DEFAULT_MAINTENANCE_MSG}"
+    else:
+        msg = f"Không gọi được model trả lời trực tiếp ({type(exc).__name__}). Vui lòng kiểm tra Ollama hoặc thử lại sau."
     trace = copy.deepcopy(spec.get("trace")) if spec.get("trace") else None
     trace = record_trace_layer(
         trace,

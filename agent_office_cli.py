@@ -1093,6 +1093,10 @@ def main(argv: list[str] | None = None) -> int:
                              ensure_ascii=False), flush=True)
         else:
             trace_cb = (lambda msg: print(msg, file=sys.stderr, flush=True)) if args.trace else None
+        from orchestrator.cli_model import ModelMaintenanceError, check_maintenance
+        maint_msg = check_maintenance()
+        if maint_msg:
+            raise ModelMaintenanceError(maint_msg, status=503, attempts=0)
         persist = bool(args.session or args.session_db or args.resume is not None)
         if args.resume is not None:
             runner = CliAgentRunner(
