@@ -8,8 +8,8 @@
 sudo apt-get update && sudo apt-get install -y bubblewrap
 
 # Run pinned version safely (works even with --ignore-scripts!):
-npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.0 doctor
-npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.0 --repo . "Fix failing unit tests"
+npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.1 doctor
+npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.1 --repo . "Fix failing unit tests"
 ```
 
 ### Windows (PowerShell / CMD)
@@ -18,17 +18,17 @@ npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.0 --repo . "Fix 
   docker run --rm -it --cap-drop=ALL --security-opt=no-new-privileges `
     -v "${PWD}:/workspace" -w /workspace `
     -e AO_OLLAMA_URL=http://host.docker.internal:11434 `
-    python:3.12-slim bash -lc "pip install -q git+https://github.com/kaka2k1/agent-office-cli.git@v0.1.0 && agent_office_cli --sandbox off --repo /workspace 'Fix tests'"
+    python:3.12-slim bash -lc "pip install -q git+https://github.com/kaka2k1/agent-office-cli.git@v0.1.1 && agent_office_cli --sandbox off --repo /workspace 'Fix tests'"
   ```
 - **Windows native (trusted repos only):**
   ```powershell
-  npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.0 doctor
-  npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.0 --repo . --permission-mode default "Fix failing tests"
+  npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.1 doctor
+  npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.1 --repo . --permission-mode default "Fix failing tests"
   ```
 
 ### Global Install (so `agent_office_cli` works directly from any terminal)
 ```bash
-npm install -g --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.0
+npm install -g --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.1
 agent_office_cli --version
 agent_office_cli doctor
 ```
@@ -40,7 +40,7 @@ agent_office_cli doctor
 - Every time you run `agent_office_cli`, it checks GitHub Releases at most once every 12 hours (non-blocking, 2s timeout, skipped on `--json`, disabled via `AO_CLI_NO_UPDATE_CHECK=1`).
 - When a new release is published, `agent_office_cli` notifies you automatically:
   ```
-  [agent_office_cli] New version available: v0.2.0 (current: v0.1.0).
+  [agent_office_cli] New version available: v0.2.0 (current: v0.1.1).
   Run `agent_office_cli update` or `npx --yes github:kaka2k1/agent-office-cli#v0.2.0`.
   ```
 - Running **`agent_office_cli update`** downloads both the release `.whl` and **`SHA256SUMS.txt`**, verifies the **SHA-256 digest** before installing, and **aborts immediately** on any checksum mismatch.

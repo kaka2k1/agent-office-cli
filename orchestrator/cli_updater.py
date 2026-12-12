@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-CLI_VERSION = "0.1.0"
+CLI_VERSION = "0.1.1"
 DEFAULT_REPO = os.environ.get("AO_CLI_UPDATE_REPO", "kaka2k1/agent-office-cli").strip() or "kaka2k1/agent-office-cli"
 CACHE_TTL_S = 12 * 3600
 
