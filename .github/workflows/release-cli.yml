@@ -1,0 +1,52 @@
+name: Release Agent Office CLI
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Verify Node launcher (zero deps, zero postinstall)
+        run: |
+          node bin/agent_office_cli.js --version
+          node -e 'const p=require("./package.json"); if(Object.keys(p.dependencies||{}).length) process.exit(1); if((p.scripts||{}).postinstall) process.exit(1);'
+
+      - name: Build Python wheel and sdist + SHA256SUMS
+        run: |
+          python -m pip install --upgrade build
+          python -m build --outdir dist/
+          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release with SHA256SUMS
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+
+      - name: Optional npm publish with OIDC provenance
+        if: ${{ secrets.NPM_TOKEN != '' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public

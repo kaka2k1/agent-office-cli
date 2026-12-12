@@ -1,0 +1,346 @@
+"""Model adapter for agent_office_cli (M1, 07/12/2026).
+
+* ``ModelAdapter`` - one callable with the CLI's ``ModelCallable`` signature ``(messages, tools, cfg) -> dict`` for two
+  providers: ``ollama`` (default; ``AO_OLLAMA_URL``) and ``openai`` (any OpenAI-compatible endpoint such as OpenRouter;
+  ``AO_CLI_OPENAI_BASE_URL`` + ``AO_CLI_OPENAI_API_KEY``; the key is never logged). Responses are normalised to the Ollama
+  shape (``{"message": {"content", "tool_calls"}}``) so the agent loop is provider-agnostic.
+* Bounded retries with exponential backoff + jitter for transient failures only (timeouts, connection errors, HTTP
+  429/500/502/503/504). Other 4xx are raised immediately. ``AO_CLI_RETRIES`` (3), ``AO_CLI_BACKOFF_BASE`` (1 s),
+  ``AO_CLI_BACKOFF_MAX`` (20 s).
+* Tool-call recovery: when the model answers in text with a JSON tool call (bare JSON, a ```json fence or
+  ``<tool_call>...</tool_call>``) naming an offered tool, it is converted to ``tool_calls``.
+* Telemetry per call (``CallUsage``) and per run (``TelemetryLedger``): provider, model_id, latency, prompt/completion
+  tokens, provider-aware cached prompt tokens (OpenAI ``prompt_tokens_details.cached_tokens``, Anthropic-style
+  ``cache_read_input_tokens``; Ollama reports none, so a byte-identical static prefix (system prompt + tool schemas) is
+  reported separately as ``estimated_prefix_reuse_tokens``; Ollama >= 0.40 reports ``prompt_eval_cached_count``, used as
+  the actual figure), retries, recovered tool calls and
+  cost (``AO_CLI_PRICE_TABLE`` JSON ``{model: {"in": usd_per_M, "out": usd_per_M, "cached_in": usd_per_M}}``; local
+  Ollama defaults to 0).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import re
+import statistics
+import time
+from dataclasses import asdict, dataclass, field
+from typing import Any, Callable
+
+import httpx
+
+TRANSIENT_STATUS = {429, 500, 502, 503, 504}
+_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
+_TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
+
+
+class ModelCallError(RuntimeError):
+    """Raised when a model call fails permanently or after the retry budget."""
+
+    def __init__(self, message: str, *, status: int | None = None, attempts: int = 1):
+        super().__init__(message)
+        self.status = status
+        self.attempts = attempts
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def estimate_tokens(text: str) -> int:
+    """Cheap, provider-independent estimate (~4 chars/token, at least 1 for non-empty text)."""
+    return (len(text) + 3) // 4 if text else 0
+
+
+def static_prefix(messages: list[dict], tools: list[dict]) -> str:
+    """The cache-eligible prefix: every leading system message plus the tool schemas, serialised deterministically."""
+    head = []
+    for m in messages:
+        if m.get("role") != "system":
+            break
+        head.append(str(m.get("content") or ""))
+    return "\n".join(head) + "\n" + json.dumps(tools or [], ensure_ascii=False, sort_keys=True)
+
+
+def price_table() -> dict:
+    raw = os.environ.get("AO_CLI_PRICE_TABLE", "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
+def call_cost(model_id: str, prompt: int, completion: int, cached: int, prices: dict | None = None) -> float:
+    p = (prices if prices is not None else price_table()).get(model_id) or {}
+    if not p:
+        return 0.0
+    uncached = max(0, prompt - cached)
+    usd = (uncached * float(p.get("in", 0)) + cached * float(p.get("cached_in", p.get("in", 0)))
+           + completion * float(p.get("out", 0))) / 1_000_000
+    return round(usd, 8)
+
+
+def recover_tool_calls(content: str, tool_names: set[str]) -> list[dict]:
+    """Parse text-embedded tool calls naming an offered tool. Returns Ollama-style tool_calls (possibly empty)."""
+    if not content or not tool_names:
+        return []
+    candidates = [m.group(1) for m in _TAG_RE.finditer(content)] + [m.group(1) for m in _FENCE_RE.finditer(content)]
+    stripped = content.strip()
+    if not candidates and stripped.startswith("{") and stripped.endswith("}"):
+        candidates.append(stripped)
+    calls = []
+    for raw in candidates:
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        name = obj.get("name") or (obj.get("function") or {}).get("name")
+        args = obj.get("arguments", obj.get("parameters", (obj.get("function") or {}).get("arguments", {})))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                continue
+        if name in tool_names and isinstance(args, dict):
+            calls.append({"function": {"name": name, "arguments": args}})
+    return calls
+
+
+@dataclass
+class CallUsage:
+    provider: str
+    model_id: str
+    latency_ms: float
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_prompt_tokens: int = 0
+    cache_source: str = "none"          # provider | none  (actual KV/prompt-cache hits reported by the server)
+    estimated_prefix_reuse_tokens: int = 0  # byte-identical static prefix vs previous call (an upper bound, not a hit)
+    retries: int = 0
+    tool_call_recovered: int = 0
+    cost_usd: float = 0.0
+    error: str | None = None
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class TelemetryLedger:
+    calls: list[CallUsage] = field(default_factory=list)
+
+    def add(self, usage: CallUsage) -> None:
+        self.calls.append(usage)
+
+    def to_dict(self) -> dict:
+        lat = [c.latency_ms for c in self.calls]
+        prompt = sum(c.prompt_tokens for c in self.calls)
+        cached = sum(c.cached_prompt_tokens for c in self.calls)
+        p95 = sorted(lat)[max(0, int(round(0.95 * len(lat))) - 1)] if lat else 0.0
+        return {
+            "calls": len(self.calls),
+            "prompt_tokens": prompt,
+            "completion_tokens": sum(c.completion_tokens for c in self.calls),
+            "cached_prompt_tokens": cached,
+            "cache_hit_rate": round(cached / prompt, 4) if prompt else 0.0,      # actual (provider-reported)
+            "cache_sources": sorted({c.cache_source for c in self.calls}),
+            "estimated_prefix_reuse_rate": round(sum(c.estimated_prefix_reuse_tokens for c in self.calls) / prompt, 4)
+            if prompt else 0.0,
+            "latency_ms_total": round(sum(lat), 1),
+            "latency_ms_p50": round(statistics.median(lat), 1) if lat else 0.0,
+            "latency_ms_p95": round(p95, 1),
+            "retries": sum(c.retries for c in self.calls),
+            "tool_call_recovered": sum(c.tool_call_recovered for c in self.calls),
+            "errors": sum(1 for c in self.calls if c.error),
+            "cost_usd": round(sum(c.cost_usd for c in self.calls), 6),
+        }
+
+
+def _transient(exc: Exception) -> tuple[bool, int | None]:
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        return code in TRANSIENT_STATUS, code
+    if isinstance(exc, (httpx.TimeoutException, httpx.TransportError, TimeoutError, ConnectionError)):
+        return True, None
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):
+        return status in TRANSIENT_STATUS, status
+    return False, None
+
+
+class ModelAdapter:
+    """Provider-agnostic model caller with retries, tool-call recovery and telemetry."""
+
+    def __init__(self, model_id: str, provider: str | None = None, *, base_url: str | None = None,
+                 api_key: str | None = None, timeout: float = 300, num_ctx: int | None = None,
+                 num_predict: int = 2048, transport: Callable[[str, dict, dict], dict] | None = None,
+                 sleep: Callable[[float], None] = time.sleep, ledger: TelemetryLedger | None = None,
+                 retries: int | None = None, backoff_base: float | None = None, backoff_max: float | None = None,
+                 rng: random.Random | None = None):
+        self.model_id = model_id
+        self.provider = (provider or os.environ.get("AO_CLI_PROVIDER") or "ollama").strip().lower()
+        if self.provider not in ("ollama", "openai"):
+            raise ValueError(f"unknown provider {self.provider!r}")
+        if self.provider == "ollama":
+            from .ollama_client import ollama_url
+            self.base_url = (base_url or ollama_url()).rstrip("/")
+        else:
+            self.base_url = (base_url or os.environ.get("AO_CLI_OPENAI_BASE_URL") or "https://openrouter.ai/api/v1").rstrip("/")
+        self._api_key = api_key if api_key is not None else os.environ.get("AO_CLI_OPENAI_API_KEY", "")
+        self.timeout = timeout
+        self.num_ctx = num_ctx
+        self.num_predict = num_predict
+        self.transport = transport or self._http
+        self.sleep = sleep
+        self.ledger = ledger or TelemetryLedger()
+        self.retries = _env_int("AO_CLI_RETRIES", 3) if retries is None else retries
+        self.backoff_base = _env_float("AO_CLI_BACKOFF_BASE", 1.0) if backoff_base is None else backoff_base
+        self.backoff_max = _env_float("AO_CLI_BACKOFF_MAX", 20.0) if backoff_max is None else backoff_max
+        self.rng = rng or random.Random()
+        self._last_prefix_hash: str | None = None
+
+    # ------------------------------------------------------------------ transport
+    def _http(self, url: str, payload: dict, headers: dict) -> dict:
+        with httpx.Client(timeout=self.timeout) as client:
+            resp = client.post(url, json=payload, headers=headers)
+            resp.raise_for_status()
+            return resp.json()
+
+    def _request(self, messages: list[dict], tools: list[dict], cfg: Any) -> tuple[str, dict, dict]:
+        temperature = getattr(cfg, "temperature", 0.0)
+        # bench pinning (pre-registered campaigns): AO_CLI_TEMPERATURE overrides the mode temperature, AO_CLI_SEED fixes sampling
+        if os.environ.get("AO_CLI_TEMPERATURE", "") != "":
+            temperature = float(os.environ["AO_CLI_TEMPERATURE"])
+        seed = os.environ.get("AO_CLI_SEED", "")
+        if self.provider == "ollama":
+            options = {"temperature": temperature, "num_predict": self.num_predict}
+            if seed != "":
+                options["seed"] = int(seed)
+            if self.num_ctx:
+                options["num_ctx"] = self.num_ctx
+            payload = {"model": self.model_id, "stream": False, "think": getattr(cfg, "think", False),
+                       "options": options, "messages": messages, "tools": tools}
+            from .ollama_client import ollama_headers
+            return self.base_url + "/api/chat", payload, ollama_headers(self.base_url)
+        oa_tools = [t if t.get("type") == "function" else {"type": "function", "function": t} for t in tools or []]
+        oa_messages = []
+        for m in messages:
+            m2 = {k: v for k, v in m.items() if k in ("role", "content", "name")}
+            if m.get("tool_calls"):
+                m2["tool_calls"] = [{"id": f"call_{i}", "type": "function",
+                                     "function": {"name": c["function"]["name"],
+                                                  "arguments": json.dumps(c["function"].get("arguments") or {})}}
+                                    for i, c in enumerate(m["tool_calls"])]
+            oa_messages.append(m2)
+        payload = {"model": self.model_id, "messages": oa_messages, "temperature": temperature,
+                   "max_tokens": self.num_predict}
+        if seed != "":
+            payload["seed"] = int(seed)
+        if oa_tools:
+            payload["tools"] = oa_tools
+        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
+        return self.base_url + "/chat/completions", payload, headers
+
+    # ------------------------------------------------------------------ normalise
+    def _normalise(self, raw: dict) -> tuple[dict, int, int, int, str]:
+        """-> (ollama-shaped response, prompt_tokens, completion_tokens, cached_tokens, cache_source)."""
+        if self.provider == "ollama":
+            # Ollama >= 0.40 reports prompt_eval_cached_count (tokens served from the KV cache). prompt_eval_count is
+            # the full prompt length in that case; older servers omit the field -> no actual cache figure.
+            has_cache = "prompt_eval_cached_count" in raw
+            return (raw, int(raw.get("prompt_eval_count") or 0), int(raw.get("eval_count") or 0),
+                    int(raw.get("prompt_eval_cached_count") or 0), "provider" if has_cache else "none")
+        choice = ((raw.get("choices") or [{}])[0]).get("message") or {}
+        calls = []
+        for c in choice.get("tool_calls") or []:
+            fn = c.get("function") or {}
+            args = fn.get("arguments") or {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args or "{}")
+                except ValueError:
+                    args = {"_raw": args}
+            calls.append({"function": {"name": fn.get("name"), "arguments": args}})
+        usage = raw.get("usage") or {}
+        cached = int(((usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
+                     or usage.get("cache_read_input_tokens") or 0)
+        msg = {"role": "assistant", "content": choice.get("content") or "", "tool_calls": calls}
+        return ({"message": msg, "done_reason": ((raw.get("choices") or [{}])[0]).get("finish_reason")},
+                int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0), cached,
+                "provider" if usage else "none")
+
+    # ------------------------------------------------------------------ call
+    def __call__(self, messages: list[dict], tools: list[dict], cfg: Any) -> dict:
+        url, payload, headers = self._request(messages, tools, cfg)
+        attempts = 0
+        t0 = time.monotonic()
+        while True:
+            attempts += 1
+            try:
+                raw = self.transport(url, payload, headers)
+                break
+            except Exception as exc:  # noqa: BLE001 - classified below
+                transient, status = _transient(exc)
+                if not transient or attempts > self.retries:
+                    usage = CallUsage(self.provider, self.model_id, round((time.monotonic() - t0) * 1000, 1),
+                                      retries=attempts - 1, error=f"{type(exc).__name__}: {str(exc)[:160]}")
+                    self.ledger.add(usage)
+                    kind = "lỗi tạm thời, đã hết số lần thử" if transient else "lỗi không thử lại"
+                    raise ModelCallError(f"{kind} ({status or type(exc).__name__}) sau {attempts} lần gọi",
+                                         status=status, attempts=attempts) from exc
+                delay = min(self.backoff_max, self.backoff_base * (2 ** (attempts - 1)))
+                self.sleep(delay * (0.5 + self.rng.random() / 2))
+        resp, prompt, completion, cached, source = self._normalise(raw)
+        prefix = static_prefix(messages, tools)
+        prefix_hash = hashlib.sha256(prefix.encode("utf-8")).hexdigest()
+        reuse = (min(prompt or estimate_tokens(prefix), estimate_tokens(prefix))
+                 if self._last_prefix_hash == prefix_hash else 0)
+        self._last_prefix_hash = prefix_hash
+        msg = resp.get("message") or {}
+        recovered = 0
+        if not msg.get("tool_calls"):
+            names = {(t.get("function") or t).get("name") for t in tools or []}
+            calls = recover_tool_calls(str(msg.get("content") or ""), {n for n in names if n})
+            if calls:
+                msg = {**msg, "tool_calls": calls, "content": ""}
+                resp = {**resp, "message": msg}
+                recovered = len(calls)
+        usage = CallUsage(self.provider, self.model_id, round((time.monotonic() - t0) * 1000, 1), prompt, completion,
+                          cached, source, reuse, attempts - 1, recovered,
+                          call_cost(self.model_id, prompt, completion, cached))
+        self.ledger.add(usage)
+        resp["_usage"] = usage.to_dict()
+        return resp
+
+
+def observe_call(ledger: TelemetryLedger, model_id: str, caller: Callable, messages: list[dict], tools: list[dict],
+                 cfg: Any) -> dict:
+    """Wrap a non-adapter (e.g. injected mock) caller so the run still records latency and any reported counts."""
+    t0 = time.monotonic()
+    resp = caller(messages, tools, cfg)
+    if isinstance(resp, dict) and "_usage" in resp:
+        return resp
+    prompt = int((resp or {}).get("prompt_eval_count") or 0)
+    completion = int((resp or {}).get("eval_count") or 0)
+    usage = CallUsage("injected", model_id, round((time.monotonic() - t0) * 1000, 1), prompt, completion)
+    ledger.add(usage)
+    if isinstance(resp, dict):
+        resp["_usage"] = usage.to_dict()
+    return resp
