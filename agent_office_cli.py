@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -781,6 +782,24 @@ def _apply_slash_workflow(
     return (False, None)
 
 
+def _print_repl_banner(args: argparse.Namespace) -> None:
+    from orchestrator.cli_updater import CLI_VERSION
+    from orchestrator.ollama_client import ollama_url
+
+    model = args.model or os.environ.get("AO_CLI_LOCKED_MODEL") or "auto"
+    sandbox = args.sandbox or os.environ.get("AO_CLI_SANDBOX", "bwrap")
+    repo_name = Path(args.repo).resolve().name or str(Path(args.repo).resolve())
+    if sys.stdout.isatty():
+        print(
+            f"\x1b[1;36mAgent Office CLI v{CLI_VERSION}\x1b[0m  "
+            f"\x1b[2m│ model={model} │ endpoint={ollama_url()} │ repo={repo_name} │ mode={args.mode} │ sandbox={sandbox}\x1b[0m"
+        )
+        print("\x1b[2mLệnh nhanh: /auto · /plan · /goal · /boost · /status · /doctor · /help · /quit\x1b[0m")
+    else:
+        print(f"Agent Office CLI v{CLI_VERSION} (model={model}, repo={repo_name}, mode={args.mode}, sandbox={sandbox})")
+        print("Agent Office interactive mode. /help để xem lệnh; /clear để bắt đầu hội thoại mới; /quit để thoát.")
+
+
 def _repl_info(args: argparse.Namespace, command: str) -> bool:
     """Built-in informational slash commands. Returns True when handled."""
     from orchestrator.cli_commands import agents_index_text, discover_agents, discover_commands, load_memory
@@ -815,13 +834,14 @@ def _repl_info(args: argparse.Namespace, command: str) -> bool:
 def _run_interactive(args: argparse.Namespace) -> int:
     """Claude Code-like REPL: follow-up lines continue the same session (resume) until /clear; slash commands."""
     from orchestrator.cli_commands import discover_commands, expand_command
-    print("Agent Office interactive mode. /help để xem lệnh; /clear để bắt đầu hội thoại mới; /quit để thoát.")
+    _print_repl_banner(args)
+    prompt_str = "\x1b[1;36myou>\x1b[0m " if sys.stdout.isatty() else "you> "
     last_session: str | None = None
     pending_compact = False
     task_index = 0
     while True:
         try:
-            line = input("you> ").strip()
+            line = input(prompt_str).strip()
         except EOFError:
             break
         except KeyboardInterrupt:
@@ -989,37 +1009,99 @@ def _run_auth_command(cmd: str, argv: list[str]) -> int:
 
 
 class _CliSpinner:
-    """Live Braille spinner + current step label + elapsed timer on stderr (TTY only)."""
+    """Live Braille spinner + completed step trail + elapsed timer on stderr (TTY only)."""
 
     _FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+    _TOOL_LABELS = {
+        "ls": "Duyệt thư mục",
+        "list_files": "Duyệt danh sách file",
+        "find_files": "Tìm file trong dự án",
+        "read_file": "Đọc file",
+        "grep": "Tìm kiếm mã nguồn",
+        "search": "Tìm kiếm mã nguồn",
+        "edit_file": "Chỉnh sửa file",
+        "multi_edit": "Chỉnh sửa nhiều đoạn",
+        "write_file": "Ghi file",
+        "run_command": "Chạy lệnh shell",
+        "run_check": "Chạy kiểm thử xác minh",
+        "finish": "Hoàn tất & tổng hợp",
+    }
 
     def __init__(self, initial: str = "Đang kết nối model & phân tích yêu cầu...", enabled: bool = True) -> None:
         self._enabled = bool(enabled and sys.stderr.isatty())
         self._step = initial
         self._t0 = 0.0
+        self._steps_done = 0
         self._stop = None
         self._thread = None
 
-    @staticmethod
-    def _format_step(raw: str) -> str:
-        s = " ".join(str(raw or "").split())
-        if not s:
-            return "Đang xử lý..."
-        low = s.lower()
-        if "list_files" in low or "find_files" in low:
-            return f"Đang duyệt cấu trúc dự án ({s[:60]})"
-        if "read_file" in low:
-            return f"Đang đọc file ({s[:60]})"
-        if "search" in low or "grep" in low or "rg" in low:
-            return f"Đang tìm kiếm trong mã nguồn ({s[:60]})"
-        if "edit" in low or "write_file" in low:
-            return f"Đang chỉnh sửa mã nguồn ({s[:60]})"
-        if "run_command" in low or "pytest" in low or "verify" in low:
-            return f"Đang chạy kiểm thử / xác minh ({s[:60]})"
-        return s[:84]
+    @classmethod
+    def _human_tool(cls, name: str) -> str:
+        return cls._TOOL_LABELS.get(name, f"Chạy công cụ {name}")
+
+    def _print_trail(self, text: str, ok: bool = True) -> None:
+        if not self._enabled:
+            return
+        icon = "\x1b[32m✓\x1b[0m" if ok else "\x1b[33m!\x1b[0m"
+        try:
+            sys.stderr.write(f"\r\x1b[2K  {icon} \x1b[2m{text}\x1b[0m\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
 
     def update(self, msg: str) -> None:
-        self._step = self._format_step(msg)
+        s = " ".join(str(msg or "").split())
+        if not s or s.startswith("[settings]"):
+            return
+        if s.startswith("[think]"):
+            m = re.search(r"turn=(\d+)", s)
+            turn = m.group(1) if m else "1"
+            self._step = f"Đang suy nghĩ & lập luận với model (vòng {turn})..."
+            return
+        if s.startswith("[tool:pre]"):
+            tname = s.split("]", 1)[1].strip().split()[0] if "]" in s else "tool"
+            self._step = f"Đang {self._human_tool(tname).lower()} ({tname})..."
+            return
+        if s.startswith("[tool]"):
+            parts = s.split()
+            tname = parts[2] if len(parts) > 2 else "tool"
+            ok = "ok=True" in s
+            self._steps_done += 1
+            self._print_trail(f"Bước {self._steps_done}: {self._human_tool(tname)} ({tname})", ok=ok)
+            self._step = "Đang phân tích kết quả..."
+            return
+        if s.startswith("[auto-check]"):
+            ok = "passed=True" in s
+            self._steps_done += 1
+            self._print_trail(f"Kiểm thử tự động: {'PASS' if ok else 'FAIL'}", ok=ok)
+            self._step = "Đang tổng hợp kết quả kiểm thử..."
+            return
+        if s.startswith("[e4-protocol]"):
+            self._step = "Đang xác minh & chốt thay đổi (E4_LEAN)..."
+            return
+        if s.startswith("[compact]"):
+            self._print_trail("Tự động nén ngữ cảnh để tối ưu bộ nhớ", ok=True)
+            return
+        if s.startswith("[loop:"):
+            if "phase=explore" in s:
+                self._step = "Đang khảo sát dự án..."
+            elif "phase=edit" in s:
+                self._step = "Đang chỉnh sửa mã nguồn..."
+            elif "phase=test" in s:
+                self._step = "Đang chạy kiểm thử..."
+            elif "finish" in s:
+                self._step = "Đang hoàn tất câu trả lời..."
+            return
+        self._step = s[:80]
+
+    @property
+    def elapsed(self) -> float:
+        import time
+        return max(0.0, time.monotonic() - self._t0) if self._t0 else 0.0
+
+    @property
+    def steps_done(self) -> int:
+        return self._steps_done
 
     def start(self) -> None:
         if not self._enabled:
@@ -1035,7 +1117,7 @@ class _CliSpinner:
             while not self._stop.is_set():
                 elapsed = time.monotonic() - self._t0
                 frame = self._FRAMES[i % len(self._FRAMES)]
-                line = f"\r\x1b[2K\x1b[36m{frame}\x1b[0m [{elapsed:4.1f}s] {self._step}"
+                line = f"\r\x1b[2K\x1b[36m{frame}\x1b[0m \x1b[2m[{elapsed:4.1f}s]\x1b[0m {self._step}"
                 try:
                     sys.stderr.write(line)
                     sys.stderr.flush()
@@ -1261,6 +1343,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         stream = sys.stderr if result.blocked else sys.stdout
         print(result.answer, file=stream)
+        if spinner is not None and spinner._enabled:
+            step_txt = f" | {spinner.steps_done} bước" if spinner.steps_done else ""
+            print(f"\x1b[2m─ Hoàn tất trong {spinner.elapsed:.1f}s{step_txt} | mode={result.mode} ─\x1b[0m", file=sys.stderr)
         if args.trace:
             print(
                 f"Trace: {' -> '.join(result.trace.get('layers', []))} | mode={result.mode} | phases={result.loop_phases}",

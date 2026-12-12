@@ -183,7 +183,7 @@ def test_model_adapter_maintenance_mode_and_busy_fallback(monkeypatch):
             req = _httpx.Request("POST", url)
             resp = _httpx.Response(
                 400,
-                text='{"error": "request (25543 tokens) exceeds the available context size (16384 tokens)"}',
+                text='{"error": "request (12000 tokens) exceeds the available context size (8192 tokens)"}',
                 request=req,
             )
             raise _httpx.HTTPStatusError("400", request=req, response=resp)
@@ -196,7 +196,7 @@ def test_model_adapter_maintenance_mode_and_busy_fallback(monkeypatch):
     ]
     out = adapter3(huge_msgs, [], _Cfg())
     assert out["message"]["content"] == "Đã đọc xong dự án."
-    assert len(seen_lens) == 2 and seen_lens[1] < seen_lens[0]
+    assert len(seen_lens) == 2 and seen_lens[0] < 20000 and seen_lens[1] < seen_lens[0]
 
 
 def _free_port() -> int:

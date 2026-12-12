@@ -9,18 +9,18 @@ Security-first local LLM coding agent CLI for **Windows & Linux**, powered by th
 ### Chạy trực tiếp qua `npx` (không cần cài trước, an toàn 0 `postinstall` script)
 ```bash
 # Kiểm tra môi trường, Python, sandbox & phiên bản:
-npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.7 doctor
+npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.8 doctor
 
 # Mở giao diện coding agent tương tác (REPL):
-npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.7
+npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.8
 
 # Hoặc chạy nhanh 1 tác vụ trực tiếp trên repo hiện tại:
-npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.7 --repo . "/auto Fix failing unit tests"
+npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.8 --repo . "/auto Fix failing unit tests"
 ```
 
 ### Cài Global (để gõ thẳng lệnh `agent_office_cli` ở bất kỳ đâu)
 ```bash
-npm install -g --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.7
+npm install -g --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.8
 agent_office_cli --version
 agent_office_cli doctor
 ```
@@ -36,9 +36,9 @@ agent_office_cli doctor
     docker run --rm -it --cap-drop=ALL --security-opt=no-new-privileges `
       -v "${PWD}:/workspace" -w /workspace `
       -e AO_OLLAMA_URL=http://host.docker.internal:11434 `
-      python:3.12-slim bash -lc "pip install -q git+https://github.com/kaka2k1/agent-office-cli.git@v0.1.7 && agent_office_cli --sandbox off --repo /workspace '/auto Fix tests'"
+      python:3.12-slim bash -lc "pip install -q git+https://github.com/kaka2k1/agent-office-cli.git@v0.1.8 && agent_office_cli --sandbox off --repo /workspace '/auto Fix tests'"
     ```
-  - *Windows native (chỉ nên dùng cho repo tin cậy của bạn):* Cần Python 3.10+ (`winget install astral-sh.uv` hoặc Python từ python.org), chạy trực tiếp bằng `npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.7`.
+  - *Windows native (chỉ nên dùng cho repo tin cậy của bạn):* Cần Python 3.10+ (`winget install astral-sh.uv` hoặc Python từ python.org), chạy trực tiếp bằng `npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.8`.
 
 ---
 
@@ -65,11 +65,11 @@ Mở trình duyệt tại **`http://<server-ip>:8787/admin/cli-users`** để:
 ```bash
 # Linux / macOS:
 export AO_CLI_AUTH_URL="http://<server-ip>:8787"
-npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.7 doctor
+npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.8 doctor
 
 # Windows PowerShell:
 $env:AO_CLI_AUTH_URL="http://<server-ip>:8787"
-npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.7 doctor
+npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.8 doctor
 ```
 - CLI sẽ yêu cầu nhập `Username` và `Password` (ẩn ký tự) **trước khi tạo venv hay cài bất kỳ gói Python nào**.
 - Sai mật khẩu hoặc tài khoản bị Admin khóa -> thoát ngay với mã lỗi `3` và không cài gì vào máy.

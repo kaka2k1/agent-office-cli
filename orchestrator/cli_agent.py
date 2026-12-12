@@ -2140,6 +2140,7 @@ class CliAgentRunner:
                     self._emit_step(f"[r9-finalize:{r9_force}] t{turns_completed + 1} green receipt -> finish")
                     resp = {"message": {"content": "", "tool_calls": [_r9_finish(r9_force)]}}
                 else:
+                    self._emit_step(f"[think] turn={turns_completed + 1}")
                     resp = self._call_model(call_messages, call_specs)
                 r9_force = None
                 if r9_np_restore is not None and isinstance(self.model_caller, ModelAdapter):
@@ -2556,12 +2557,37 @@ class CliAgentRunner:
             emit_trace_log(agent_trace, channel="cli")
             self._emit_step(f"[trace] layers={agent_trace.get('layers')} phases={loop_phases}")
 
+            if not final_answer and not self.check and not state.files_edited and not stuck_detected:
+                # Graceful read-only synthesis when tool turns are exhausted on an informational query
+                try:
+                    self._emit_step("[loop:synthesize] Đang tổng hợp câu trả lời từ dữ liệu đã đọc...")
+                    synth_msgs = list(messages) + [{
+                        "role": "user",
+                        "content": (
+                            "Đã hoàn tất bước thu thập thông tin. Không gọi thêm công cụ nữa — "
+                            "hãy tổng hợp câu trả lời rõ ràng, súc tích dựa trên những gì bạn đã đọc được."
+                        ),
+                    }]
+                    synth_resp = self._call_model(synth_msgs, [])
+                    synth_txt = str(((synth_resp or {}).get("message") or {}).get("content") or "").strip()
+                    if synth_txt:
+                        final_answer = synth_txt
+                        verified_done = True
+                except Exception:
+                    pass
+
             if not final_answer:
-                final_answer = (
-                    f"Đã hoàn tất vòng lặp ở chế độ `{self.cfg.name}`."
-                    if verified_done
-                    else (latest_diag["summary"] if latest_diag else (final_limitations or "Chưa hoàn tất điều kiện kiểm thử."))
-                )
+                if verified_done:
+                    final_answer = f"Đã hoàn tất vòng lặp ở chế độ `{self.cfg.name}`."
+                elif latest_diag:
+                    final_answer = latest_diag["summary"]
+                elif final_limitations:
+                    final_answer = final_limitations
+                elif not self.check and not state.files_edited:
+                    read_hint = f" (đã đọc {len(state.files_read)} file)" if state.files_read else ""
+                    final_answer = f"Đã đạt giới hạn lượt xử lý{read_hint}. Bạn có thể tăng `--max-loops` hoặc thu hẹp câu hỏi."
+                else:
+                    final_answer = "Chưa hoàn tất điều kiện kiểm thử."
             if not verified_done and state.sandbox_error and state.sandbox_error not in final_answer:
                 final_answer = f"{final_answer}\n\n{state.sandbox_error}"
 

@@ -412,6 +412,14 @@ class ModelAdapter:
         if maint_msg:
             raise ModelMaintenanceError(maint_msg, status=503, attempts=0)
         cur_messages = messages
+        # Proactive context cap for local servers (e.g. llama-server -c 16384) to avoid a wasted HTTP 400 round-trip
+        proactive_ctx = _env_int("AO_CLI_MAX_CTX", 16384 if self.provider == "ollama" else 0)
+        if proactive_ctx > 0:
+            est_prompt = estimate_tokens(json.dumps(cur_messages, ensure_ascii=False)) + estimate_tokens(
+                json.dumps(tools or [], ensure_ascii=False)
+            )
+            if est_prompt > proactive_ctx - min(self.num_predict, proactive_ctx // 4) - 512:
+                cur_messages = _trim_messages_for_ctx(cur_messages, proactive_ctx, self.num_predict, tools)
         url, payload, headers = self._request(cur_messages, tools, cfg)
         attempts = 0
         ctx_trimmed = False
