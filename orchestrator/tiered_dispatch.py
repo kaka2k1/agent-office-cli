@@ -1209,6 +1209,7 @@ def _tier1_error_payload(spec: dict, exc: Exception) -> dict:
     t0 = spec["t0"]
     vision_notes = spec["vision_notes"]
     latency_ms = round((time.monotonic() - t0) * 1000, 1)
+    is_timeout = isinstance(exc, (httpx.TimeoutException, TimeoutError))
     status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
     if _is_maintenance_failure(exc, status):
         msg = f"[Bảo trì] {DEFAULT_MAINTENANCE_MSG}"
