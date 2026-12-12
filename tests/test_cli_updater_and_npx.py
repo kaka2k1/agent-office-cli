@@ -55,3 +55,51 @@ def test_node_npx_launcher_version_and_doctor() -> None:
     d = subprocess.run(["node", str(launcher), "doctor"], capture_output=True, text=True, env=env, check=True)
     assert f"v{CLI_VERSION}" in d.stdout
     assert "AO_CLI_SANDBOX" in d.stdout
+
+
+def test_agy_style_slash_commands(tmp_path: Path, monkeypatch) -> None:
+    import argparse
+    import agent_office_cli as cli
+
+    args = argparse.Namespace(
+        repo=tmp_path,
+        mode="medium",
+        permission_mode=None,
+        max_loops=None,
+        sandbox=None,
+    )
+    monkeypatch.setenv("AO_CLI_E4_PROTOCOL", "0")
+    monkeypatch.setenv("AO_CLI_LEAN_TOOLS", "0")
+    monkeypatch.setenv("AO_CLI_TX_EDIT", "0")
+
+    # /auto toggles acceptEdits + E4_LEAN
+    handled, task = cli._apply_slash_workflow(args, "/auto Fix bug")
+    assert handled is True and task == "Fix bug"
+    assert args.permission_mode == "acceptEdits"
+    assert os.environ.get("AO_CLI_E4_PROTOCOL") == "1"
+
+    # /plan switches to plan mode
+    handled, task = cli._apply_slash_workflow(args, "/plan Design auth")
+    assert handled is True and task is not None and "[PLAN_MODE]" in task
+    assert args.permission_mode == "plan"
+
+    # /goal elevates mode=high and max_loops>=8
+    handled, task = cli._apply_slash_workflow(args, "/goal Ship feature")
+    assert handled is True and task is not None and "[GOAL_MODE]" in task
+    assert args.mode == "high" and args.max_loops >= 8
+
+    # /boost sets mode=xhigh
+    handled, task = cli._apply_slash_workflow(args, "/boost")
+    assert handled is True and task is None and args.mode == "xhigh"
+
+    # /mode & /sandbox & /status
+    assert cli._apply_slash_workflow(args, "/mode low") == (True, None)
+    assert args.mode == "low"
+    assert cli._apply_slash_workflow(args, "/sandbox auto") == (True, None)
+    assert args.sandbox == "auto"
+    assert cli._apply_slash_workflow(args, "/status") == (True, None)
+
+    # /grill-me sets plan mode and returns interview prompt
+    handled, task = cli._apply_slash_workflow(args, "/grill-me API design")
+    assert handled is True and task is not None and "[GRILL_ME]" in task
+    assert args.permission_mode == "plan"

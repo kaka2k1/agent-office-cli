@@ -661,16 +661,124 @@ def _interactive_feedback(args: argparse.Namespace, session_id: str, command: st
 
 
 _REPL_BUILTINS = {
-    "/help": "Danh sách lệnh",
-    "/clear": "Bắt đầu hội thoại mới (phiên mới)",
+    "/auto [task]": "Chế độ tự động (acceptEdits + E4_LEAN), tự sửa & verify",
+    "/plan [task]": "Chế độ lập kế hoạch trước (read-only plan mode trước khi sửa)",
+    "/goal <task>": "Chế độ chạy kỹ tới khi đạt mục tiêu (mode=high, max_loops>=8)",
+    "/boost [task]": "Chế độ suy luận sâu tối đa (mode=xhigh) cho bài khó",
+    "/grill-me [topic]": "Hỏi ngược làm rõ yêu cầu & thiết kế trước khi code",
+    "/mode <low|medium|high|xhigh>": "Đổi độ sâu suy luận trong phiên hiện tại",
+    "/sandbox <bwrap|auto|off>": "Xem hoặc đổi chế độ sandbox",
+    "/status": "Xem trạng thái phiên (mode, permission, sandbox, version)",
+    "/doctor": "Kiểm tra môi trường, sandbox và kết nối LLM",
+    "/update [--check]": "Kiểm tra hoặc cập nhật phiên bản mới (xác minh SHA-256)",
+    "/clear, /new": "Bắt đầu hội thoại mới (phiên mới)",
     "/compact": "Tóm tắt hội thoại hiện tại trước lượt tiếp theo",
     "/memory": "Các file memory (AGENTS.md/CLAUDE.md) đang được nạp",
     "/agents": "Các sub-agent dùng được (built-in + .claude/agents)",
     "/permissions": "Permission rules và chế độ quyền từ settings.json",
     "/hooks": "Các hook đã cấu hình",
     "/like, /dislike [tag] [note], /correct <text>": "Đánh giá phiên hiện tại",
-    "/quit": "Thoát",
+    "/quit, /exit": "Thoát",
 }
+
+
+def _apply_slash_workflow(
+    args: argparse.Namespace,
+    raw_line: str,
+    *,
+    last_session: str | None = None,
+) -> tuple[bool, str | None]:
+    """Handle agy-style workflow slash commands (/auto, /plan, /goal, /boost, /grill-me, /mode, /sandbox, /status, /doctor, /update).
+
+    Returns ``(handled, transformed_task)``:
+    - ``(True, None)``: command fully handled (no LLM turn needed, e.g. mode switch or /status).
+    - ``(True, task_str)``: settings updated AND ``task_str`` should be executed immediately.
+    - ``(False, None)``: not one of these workflow commands.
+    """
+    from orchestrator.cli_updater import CLI_VERSION, run_doctor_command, run_update_command
+
+    head, _, rest = raw_line.strip().partition(" ")
+    cmd = head.lower()
+    rest = rest.strip()
+
+    if cmd == "/auto":
+        args.permission_mode = "acceptEdits"
+        os.environ["AO_CLI_E4_PROTOCOL"] = "1"
+        os.environ["AO_CLI_LEAN_TOOLS"] = "1"
+        os.environ["AO_CLI_TX_EDIT"] = "1"
+        print("[/auto] Đã bật chế độ tự động (permission=acceptEdits, E4_LEAN=ON).")
+        return (True, rest if rest else None)
+
+    if cmd == "/plan":
+        args.permission_mode = "plan"
+        print("[/plan] Đã bật chế độ lập kế hoạch (permission=plan — chỉ đọc & lập kế hoạch trước khi sửa).")
+        if rest:
+            return (True, f"[PLAN_MODE] Lập kế hoạch chi tiết từng bước, nêu rõ file cần sửa và rủi ro trước khi chỉnh sửa cho yêu cầu sau:\n{rest}")
+        return (True, None)
+
+    if cmd == "/goal":
+        if not rest:
+            print("Cách dùng: /goal <mục tiêu cần hoàn thành triệt để>", file=sys.stderr)
+            return (True, None)
+        args.mode = "high"
+        args.permission_mode = args.permission_mode or "acceptEdits"
+        args.max_loops = max(int(args.max_loops or 0), 8)
+        os.environ["AO_CLI_E4_PROTOCOL"] = "1"
+        os.environ["AO_CLI_TX_EDIT"] = "1"
+        print(f"[/goal] Đã bật chế độ mục tiêu (mode=high, max_loops={args.max_loops}, permission={args.permission_mode}).")
+        return (True, f"[GOAL_MODE] Thực hiện triệt để đến khi hoàn thành và kiểm thử sạch mọi điều kiện cho mục tiêu sau:\n{rest}")
+
+    if cmd == "/boost":
+        args.mode = "xhigh"
+        print("[/boost] Đã bật chế độ suy luận sâu (mode=xhigh).")
+        return (True, rest if rest else None)
+
+    if cmd == "/grill-me":
+        args.permission_mode = "plan"
+        topic = rest or "yêu cầu/kiến trúc hiện tại trong repo"
+        print("[/grill-me] Đã bật chế độ phản biện thiết kế (read-only).")
+        return (
+            True,
+            f"[GRILL_ME] Không sửa file. Hãy đặt 3–5 câu hỏi sắc bén nhất để làm rõ yêu cầu, điều kiện biên và trade-off thiết kế cho: {topic}",
+        )
+
+    if cmd == "/mode":
+        valid = ("low", "medium", "high", "xhigh")
+        if rest not in valid:
+            print(f"Mode hiện tại: {args.mode}. Chọn một trong: {', '.join(valid)}")
+            return (True, None)
+        args.mode = rest
+        print(f"[/mode] Đã chuyển mode sang `{args.mode}`.")
+        return (True, None)
+
+    if cmd == "/sandbox":
+        valid = ("bwrap", "auto", "off")
+        if rest not in valid:
+            cur = args.sandbox or os.environ.get("AO_CLI_SANDBOX", "bwrap")
+            print(f"Sandbox hiện tại: {cur}. Chọn một trong: {', '.join(valid)}")
+            return (True, None)
+        args.sandbox = rest
+        print(f"[/sandbox] Đã chuyển sandbox sang `{args.sandbox}`.")
+        return (True, None)
+
+    if cmd == "/status":
+        print(
+            f"version=v{CLI_VERSION} | mode={args.mode} | permission={args.permission_mode or 'default'} | "
+            f"sandbox={args.sandbox or os.environ.get('AO_CLI_SANDBOX', 'bwrap')} | "
+            f"E4_LEAN={os.environ.get('AO_CLI_E4_PROTOCOL', '0')}/{os.environ.get('AO_CLI_LEAN_TOOLS', '0')} | "
+            f"session={last_session or '(new)'} | repo={Path(args.repo).resolve()}"
+        )
+        return (True, None)
+
+    if cmd == "/doctor":
+        run_doctor_command()
+        return (True, None)
+
+    if cmd == "/update":
+        run_update_command(shlex.split(rest) if rest else [])
+        return (True, None)
+
+    return (False, None)
 
 
 def _repl_info(args: argparse.Namespace, command: str) -> bool:
@@ -723,7 +831,7 @@ def _run_interactive(args: argparse.Namespace) -> int:
             continue
         if line in {"/quit", "/exit"}:
             break
-        if line == "/clear":
+        if line in {"/clear", "/new"}:
             last_session = None
             print("Đã bắt đầu hội thoại mới.")
             continue
@@ -744,14 +852,20 @@ def _run_interactive(args: argparse.Namespace) -> int:
             _interactive_feedback(args, last_session, command, " ".join(parts[1:]))
             continue
         if line.startswith("/"):
-            head, _, rest = line.partition(" ")
-            if _repl_info(args, head):
-                continue
-            custom = discover_commands(Path(args.repo)).get(head[1:])
-            if custom is None:
-                print(f"Không có lệnh {head}. Gõ /help.", file=sys.stderr)
-                continue
-            line = expand_command(custom, rest.strip())
+            handled_wf, wf_task = _apply_slash_workflow(args, line, last_session=last_session)
+            if handled_wf:
+                if wf_task is None:
+                    continue
+                line = wf_task
+            else:
+                head, _, rest = line.partition(" ")
+                if _repl_info(args, head):
+                    continue
+                custom = discover_commands(Path(args.repo)).get(head[1:])
+                if custom is None:
+                    print(f"Không có lệnh {head}. Gõ /help.", file=sys.stderr)
+                    continue
+                line = expand_command(custom, rest.strip())
 
         task_index += 1
         follow_up = last_session is not None
@@ -923,7 +1037,22 @@ def main(argv: list[str] | None = None) -> int:
     task = (args.task or "").strip()
     check = (args.check or "").strip()
 
-    if args.interactive:
+    # Support one-shot agy-style slash commands (e.g., `agent_office_cli "/plan Refactor auth"`)
+    if task.startswith("/"):
+        handled_wf, wf_task = _apply_slash_workflow(args, task, last_session=args.session)
+        if handled_wf:
+            if wf_task is None:
+                return 0
+            task = wf_task
+
+    if args.interactive or (
+        not task
+        and not args.list_sessions
+        and args.resume is None
+        and not args.json
+        and getattr(args, "output_format", None) is None
+        and sys.stdin.isatty()
+    ):
         if args.resume is not None or args.session:
             parser.error("--interactive creates a separate session for each task; do not combine it with --resume or --session.")
         return _run_interactive(args)
