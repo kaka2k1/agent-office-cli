@@ -161,6 +161,24 @@ def test_admin_ui_and_cli_auth_api(tmp_path: Path, monkeypatch):
     csv_r = client.get("/api/cli-admin/usage/export.csv")
     assert csv_r.status_code == 200 and "qwen4-35b" in csv_r.text
 
+    # Centralized /like, /dislike, /correct feedback endpoints + JSONL export
+    f1 = client.post(
+        "/v1/cli-auth/feedback",
+        headers={"Authorization": f"Bearer {tok_u}"},
+        json={"rating": "like", "model": "qwen4-35b", "note": "sửa bug chuẩn", "task_preview": "fix calc.py"},
+    )
+    assert f1.status_code == 200 and f1.json()["rating"] == "like"
+    f2 = client.post(
+        "/v1/cli-auth/feedback",
+        headers={"Authorization": f"Bearer {tok_u}"},
+        json={"rating": "dislike", "model": "qwen4-35b", "note": "hơi dài dòng", "task_preview": "explain"},
+    )
+    assert f2.status_code == 200 and f2.json()["rating"] == "dislike"
+    flist = client.get("/api/cli-admin/feedback").json()
+    assert flist["stats"]["likes"] == 1 and flist["stats"]["dislikes"] == 1 and flist["stats"]["total"] == 2
+    fexp = client.get("/api/cli-admin/feedback/export.jsonl")
+    assert fexp.status_code == 200 and "sửa bug chuẩn" in fexp.text
+
 
 def test_model_adapter_maintenance_mode_and_busy_fallback(monkeypatch):
     from orchestrator.cli_model import ModelAdapter, ModelMaintenanceError
@@ -331,3 +349,109 @@ def test_npx_launcher_pre_install_auth_gate_e2e(tmp_path: Path, monkeypatch):
     finally:
         server.should_exit = True
         th.join(timeout=5)
+
+
+def test_account_usage_filters(tmp_path):
+    store = CliUserStore(tmp_path / "metrics.db")
+    store.record_usage("a", source="web", prompt_tokens=15, ok=False)
+    store.record_usage("b", source="ui", prompt_tokens=19)
+    store.record_usage("a", source="cli", completion_tokens=11)
+    with store._conn() as con:
+        con.execute("UPDATE cli_usage SET ts=0 WHERE username='b'")
+    assert store.usage_summary(days=7)["kpi"]["tokens_total"] == 26
+    report = store.usage_summary("web", username="A")
+    assert report["by_account"][0]["errors"] == 1
+    assert report["by_account"][0]["ui"] == 15
+    assert report["accounts"] == ["a", "b"]
+    assert report["kpi"]["tokens_total"] == 15
+    assert len(report["recent"]) == 1
+    assert not store.usage_summary(username="' OR 1=1 --")["recent"]
+
+
+def test_web_usage_candidates_private(tmp_path, monkeypatch):
+    from orchestrator.web_usage import record_web_usage
+    from orchestrator.tiered_dispatch import _ollama_counts
+    db = tmp_path / "counts.db"
+    store = CliUserStore(db)
+    monkeypatch.delenv("AO_CLI_AUTH_URL", raising=False)
+    monkeypatch.setenv("AO_CLI_USERS_DB", str(db))
+    counts = _ollama_counts(dict(prompt_eval_count=13, eval_count=4))
+    assert counts == {"usage": {"prompt_tokens": 13, "completion_tokens": 4}}
+    assert not _ollama_counts({})
+    row = dict(model="test", reply="private-message", **counts)
+    record_web_usage("private-id", dict(candidates=[row, row], **counts), "")
+    data = store.usage_summary("ui")
+    assert data["kpi"]["tokens_total"] == 34
+    assert "private" not in str(data)
+
+
+def test_filtered_usage_csv(tmp_path):
+    import csv
+    import io
+    store = CliUserStore(tmp_path / "filter.db")
+    store.record_usage("one", source="ui", model="=1+2", task_preview="@formula")
+    store.record_usage("one", source="cli")
+    store.record_usage("two", source="ui")
+    rows = list(csv.DictReader(io.StringIO(store.export_usage_csv("web", "ONE", 1))))
+    assert len(rows) == 1 and rows[0]["username"] == "one"
+    assert rows[0]["model"] == "'=1+2" and rows[0]["task_preview"] == "'@formula"
+
+
+def test_missing_counts_distinct_from_zero(tmp_path, monkeypatch):
+    from orchestrator.web_usage import record_web_usage
+    db = tmp_path / "missing.db"
+    store = CliUserStore(db)
+    monkeypatch.delenv("AO_CLI_AUTH_URL", raising=False)
+    monkeypatch.setenv("AO_CLI_USERS_DB", str(db))
+    for usage in [{}, {"prompt_tokens": 8}, {"prompt_tokens": 0, "completion_tokens": 0}]:
+        record_web_usage("owner", {"model": "test", "usage": usage}, "")
+    report = store.usage_summary("ui")
+    assert report["kpi"]["tokens_total"] == 8
+    assert report["kpi"]["incomplete"] == 2
+    assert [row["counts_complete"] for row in report["recent"]] == [1, 0, 0]
+
+
+def test_remote_usage_one_destination(tmp_path, monkeypatch):
+    from orchestrator import web_usage
+    from unittest.mock import Mock
+    db = tmp_path / "collector.db"
+    store = CliUserStore(db)
+    monkeypatch.setenv("AO_CLI_USERS_DB", str(db))
+    monkeypatch.setenv("AO_CLI_AUTH_URL", "https://collector.invalid")
+    monkeypatch.setenv("AO_USAGE_INTERNAL_KEY", "fixture")
+    post = Mock()
+    monkeypatch.setattr(web_usage.httpx, "post", post)
+    payload = {"model": "local", "reply": "sensitive", "usage": {"prompt_tokens": 9, "completion_tokens": 2}}
+    web_usage.record_web_usage("visitor", payload, "")
+    post.assert_called_once()
+    event = post.call_args.kwargs["json"]
+    assert "sensitive" not in str(event) and "visitor" not in str(event)
+    assert event["counts_complete"] and event["prompt_tokens"] == 9
+    assert not store.usage_summary()["recent"]
+    post.side_effect = web_usage.httpx.ConnectError("offline")
+    web_usage.record_web_usage("visitor", payload, "")
+    assert store.usage_summary()["kpi"]["tokens_total"] == 11
+
+
+def test_named_operator_usage_mapping_and_rolling_buckets(tmp_path, monkeypatch):
+    from orchestrator.web_usage import account_for, record_web_usage
+    db = tmp_path / "usage-map.db"
+    store = CliUserStore(db)
+    monkeypatch.setenv("AO_CLI_USERS_DB", str(db))
+    monkeypatch.setenv("AO_UI_USAGE_ACCOUNTS", '{"Alice":"shared","env":"shared"}')
+    assert account_for("op_Alice").startswith("web:")
+    assert account_for("op_env", named_operator=True).startswith("web:")
+    assert account_for("op_Tom", named_operator=True) == "operator:tom"
+    monkeypatch.setattr("time.time", lambda: 20000000)
+    store.record_usage("shared", prompt_tokens=23)
+    with store._conn() as con:
+        con.execute("UPDATE cli_usage SET ts=ts-86400")
+    record_web_usage("op_Alice", {"usage": {"prompt_tokens": 4, "completion_tokens": 7}},
+                     "", named_operator=True)
+    report = store.usage_summary(days=1, username="shared")
+    assert len(report["trend"]) == 24
+    assert report["trend"][0]["cli"] == 23
+    assert report["trend"][-1]["ui"] == 11
+    assert report["kpi"]["tokens_total"] == 34
+    assert sum(r["cli"] for r in store.usage_summary("ui", days=7)["trend"]) == 0
+    assert len(store.usage_summary()["trend"]) == 30

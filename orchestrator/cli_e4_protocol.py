@@ -60,6 +60,20 @@ def e4_min_tests_for_commit() -> int:
         return 0
 
 
+def unittest_counts(text: str) -> tuple[int, int, int] | None:
+    """unittest's Ran includes skips and expected failures, unlike pytest's passed."""
+    summaries = list(re.finditer(r"(?m)^Ran (\d+) tests?\b[^\n]*", text))
+    if not summaries:
+        return None
+    summary = summaries[-1]
+    tail = text[summary.end():]
+    skipped = re.search(r"\bskipped=(\d+)", tail)
+    xfailed = re.search(r"\bexpected failures=(\d+)", tail)
+    skips = int(skipped[1]) if skipped else 0
+    expected = int(xfailed[1]) if xfailed else 0
+    return max(0, int(summary[1]) - skips - expected), skips, expected
+
+
 def _parse_tests_passed(receipt: dict[str, Any]) -> int | None:
     val = receipt.get("tests_passed")
     if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
@@ -68,10 +82,8 @@ def _parse_tests_passed(receipt: dict[str, Any]) -> int | None:
     m = re.search(r"\b(\d+)\s+passed\b", txt)
     if m:
         return int(m.group(1))
-    m2 = re.search(r"\bRan\s+(\d+)\s+tests?\b", txt)
-    if m2:
-        return int(m2.group(1))
-    return None
+    summary = unittest_counts(txt)
+    return summary[0] if summary else None
 
 
 def _count_provably_trivial_tests(repo: Path) -> int:
@@ -498,14 +510,15 @@ class E4ProtocolController:
 
         tests_passed = _parse_tests_passed(receipt)
         trivial_discounted = _count_provably_trivial_tests(self.repo) if (self.weak_suite_min_tests > 0 and tests_passed is not None) else 0
-        effective_passed = max(0, tests_passed - trivial_discounted) if tests_passed is not None else None
+        # An unrecognized runner summary supplies no evidence for an explicit minimum.
+        # Keep the raw count as None in telemetry, distinct from a measured zero.
+        effective_passed = max(0, (tests_passed or 0) - trivial_discounted)
         self.last_tests_passed = tests_passed
         self.last_trivial_discounted = trivial_discounted
 
         # Round 8 P0: remove test-file-edit bypass AND mark weak snapshots ineligible so FINALIZE never promotes them!
         if (
             self.weak_suite_min_tests > 0
-            and effective_passed is not None
             and effective_passed < self.weak_suite_min_tests
         ):
             self.evidence_policy_passed = False
@@ -541,6 +554,14 @@ class E4ProtocolController:
         if report.advisories:
             self.advisories.extend(report.advisories[:8])
 
+        if report.status == "incomplete":
+            self.snapshots.mark_ineligible(workspace_hash, "incomplete_task_examples")
+            self.internal_status = "UNVERIFIED"
+            self.evidence_policy_passed = False
+            self.commit_gate_failures.append("incomplete_task_examples")
+            self._go("SOLVE")
+            return "continue", {"reason": "incomplete_task_examples"}
+
         if report.status != "violation":
             self.internal_status = "ACCEPTED"
             self._go("COMMIT")
@@ -575,7 +596,11 @@ class E4ProtocolController:
     ) -> tuple[bool, dict[str, Any]]:
         """Interrupt-driven FINALIZE: commit current verified state or restore latest eligible snapshot."""
         self._go("FINALIZE")
-        if current_verified and current_hash and not self.snapshots.is_ineligible(current_hash):
+        # Interrupts can arrive before on_verified has checked the configured minimum.
+        evidence_checked = not self.weak_suite_min_tests or any(
+            rec.workspace_hash == current_hash and rec.eligible for rec in self.snapshots.records
+        )
+        if current_verified and current_hash and evidence_checked and not self.snapshots.is_ineligible(current_hash):
             self.internal_status = "ACCEPTED"
             self._go("COMMIT")
             self._go("ACCEPT")

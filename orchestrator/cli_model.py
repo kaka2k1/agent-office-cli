@@ -257,6 +257,7 @@ class CallUsage:
     tool_call_recovered: int = 0
     cost_usd: float = 0.0
     error: str | None = None
+    counts_complete: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -276,6 +277,7 @@ class TelemetryLedger:
         p95 = sorted(lat)[max(0, int(round(0.95 * len(lat))) - 1)] if lat else 0.0
         return {
             "calls": len(self.calls),
+            "counts_complete": bool(self.calls) and all(c.counts_complete for c in self.calls),
             "prompt_tokens": prompt,
             "completion_tokens": sum(c.completion_tokens for c in self.calls),
             "cached_prompt_tokens": cached,
@@ -460,6 +462,11 @@ class ModelAdapter:
                 delay = min(self.backoff_max, self.backoff_base * (2 ** (attempts - 1)))
                 self.sleep(delay * (0.5 + self.rng.random() / 2))
         resp, prompt, completion, cached, source = self._normalise(raw)
+        if self.provider == "ollama":
+            complete = raw.get("prompt_eval_count") is not None and raw.get("eval_count") is not None
+        else:
+            reported = raw.get("usage") or {}
+            complete = reported.get("prompt_tokens") is not None and reported.get("completion_tokens") is not None
         prefix = static_prefix(messages, tools)
         prefix_hash = hashlib.sha256(prefix.encode("utf-8")).hexdigest()
         reuse = (min(prompt or estimate_tokens(prefix), estimate_tokens(prefix))
@@ -476,7 +483,7 @@ class ModelAdapter:
                 recovered = len(calls)
         usage = CallUsage(self.provider, self.model_id, round((time.monotonic() - t0) * 1000, 1), prompt, completion,
                           cached, source, reuse, attempts - 1, recovered,
-                          call_cost(self.model_id, prompt, completion, cached))
+                          call_cost(self.model_id, prompt, completion, cached), counts_complete=complete)
         self.ledger.add(usage)
         resp["_usage"] = usage.to_dict()
         return resp
@@ -491,7 +498,9 @@ def observe_call(ledger: TelemetryLedger, model_id: str, caller: Callable, messa
         return resp
     prompt = int((resp or {}).get("prompt_eval_count") or 0)
     completion = int((resp or {}).get("eval_count") or 0)
-    usage = CallUsage("injected", model_id, round((time.monotonic() - t0) * 1000, 1), prompt, completion)
+    complete = all((resp or {}).get(key) is not None for key in ("prompt_eval_count", "eval_count"))
+    usage = CallUsage("injected", model_id, round((time.monotonic() - t0) * 1000, 1), prompt, completion,
+                      counts_complete=complete)
     ledger.add(usage)
     if isinstance(resp, dict):
         resp["_usage"] = usage.to_dict()

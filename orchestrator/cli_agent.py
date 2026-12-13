@@ -31,7 +31,7 @@ from typing import Any, Callable
 from .agent_loop import NoCallPolicy, args_dict, strip_think
 from .attachments import ExtractedAttachment, parse_chat_attachments
 from .cli_sessions import CliSessionStore, SessionBusyError, SessionNotFoundError
-from .cli_e4_protocol import E4ProtocolController, e4_protocol_enabled
+from .cli_e4_protocol import E4ProtocolController, ProbeReport, e4_protocol_enabled, run_deterministic_probes
 from .cli_settings import PERMISSION_MODES, evaluate_permission, load_settings, run_hooks
 from .cli_tools import _rel_posix as _tools_rel_posix, _safe_repo_path as _tools_safe_path
 from .cli_spec import (coverage_gaps, current_files, extract_examples, extract_requirements, fail_before_fix,
@@ -86,6 +86,7 @@ _DIGEST_KEYS = ("output_offloaded", "scratch_file", "summary_line", "failed_test
 from .cli_tools import (
     FORBIDDEN_FILENAMES,
     MUTATING_TOOLS,
+    workspace_content_hash,
     workspace_fingerprint,
     ToolSessionState,
     check_bash_permission,
@@ -886,8 +887,11 @@ class CliAgentRunner:
             {"role": "user", "content": prompt},
         ]
 
+        original_specs = sub_specs
+        offered = allowed_sub_tools
+
         def execute_child(name: str, args: dict) -> dict:
-            if name not in allowed_sub_tools:
+            if name not in allowed_sub_tools or name not in offered:
                 return {"ok": False, "error": f"Sub-agent '{role}' cannot invoke '{name}'."}
             return dispatch_cli_tool(sub_state, name, args)
 
@@ -926,7 +930,9 @@ class CliAgentRunner:
         sub_turns = 0
         budget = max(1, max_turns)
         stop_blocked = 0
+        truncated = 0
         turn = 0
+        read_succeeded = False
         while turn < budget:
             turn += 1
             sub_turns = turn
@@ -935,16 +941,34 @@ class CliAgentRunner:
             sub_messages, _ = compact_messages(
                 sub_messages, budget_chars=min(self.context_budget_chars, child_cfg.context_budget_chars),
                 files_edited=sub_state.files_edited, keep_recent=3)
-            resp = self._call_model(sub_messages, sub_specs, child_cfg)
+            turn_specs = sub_specs
+            if turn == budget and read_succeeded and not stop_blocked and role == "explore" and adef.source == "builtin":
+                turn_specs = [t for t in sub_specs if t["function"]["name"] == "finish"] or sub_specs
+            offered = {tool["function"]["name"] for tool in turn_specs}
+            resp = self._call_model(sub_messages, turn_specs, child_cfg)
+            if resp.get("done_reason") == "length":
+                # A truncated tool call may contain syntactically valid but incomplete arguments.
+                truncated += 1
+                if truncated > 1 or turn >= budget:
+                    break
+                sub_messages.append({"role": "user", "content": (
+                    "Your last response was cut off and discarded. No tools from it ran. "
+                    "Give a concise answer or one complete tool call.")})
+                continue
             msg = resp.get("message") or {}
             content = strip_think(str(msg.get("content") or ""))
             tool_calls = msg.get("tool_calls") or []
-            if not tool_calls:
-                sub_summary = "" if resp.get("done_reason") == "length" else content
+            if not tool_calls and not content.strip():
                 break
-            sub_messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
-            done = False
+            done = not tool_calls
+            if done:
+                sub_summary = content
+                sub_messages.append({"role": "assistant", "content": content})
+            else:
+                sub_messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
             for t_name, _, res in _dispatch_batches(tool_calls, execute_child):
+                if t_name == "read_file" and res.get("ok"):
+                    read_succeeded = True
                 sub_messages.append({"role": "tool", "name": t_name, "content": json.dumps(res, ensure_ascii=False)})
                 if t_name == "finish" and res.get("ok"):
                     sub_summary = str(res.get("summary") or "")
@@ -959,6 +983,7 @@ class CliAgentRunner:
                         # Claude Code semantics: a blocking SubagentStop hook sends the sub-agent back to work.
                         sub_summary = ""
                         stop_blocked += 1
+                        sub_specs = original_specs
                         budget = max(budget, turn + 2)
                         sub_messages.append({"role": "user", "content": f"SubagentStop hook: {hr.reason[:2000]}"})
                         continue
@@ -978,6 +1003,7 @@ class CliAgentRunner:
             "role": role,
             "prompt": prompt[:200],
             "turns": sub_turns,
+            "truncated_responses": truncated,
             "ok": bool(sub_summary.strip()),
             "effort": child_cfg.model_effort,
             "latency_ms": round((time.monotonic() - started) * 1000, 1),
@@ -1372,6 +1398,10 @@ class CliAgentRunner:
             if "latency_ms" in res and res.get("model"):
                 self.telemetry.add(CallUsage(
                     "ollama", res["model"], res["latency_ms"],
+                    counts_complete=all((res.get("usage") or {}).get(key) is not None
+                                        for key in ("prompt_tokens", "completion_tokens")),
+                    prompt_tokens=(res.get("usage") or {}).get("prompt_tokens", 0),
+                    completion_tokens=(res.get("usage") or {}).get("completion_tokens", 0),
                     error=None if res.get("ok") else res.get("status") or "failed",
                 ))
             trace = res.get("trace") or decision.trace
@@ -1801,6 +1831,11 @@ class CliAgentRunner:
                     + ". Kỳ vọng trong các test này có thể sai. Đối chiếu từng assert với câu chữ NGUYÊN VĂN của đề "
                       "trước khi sửa code; nếu test sai thì sửa test cho đúng đề (không xoá/skip test), rồi chạy lại check.")
         spec_examples: list[dict] = list(getattr(self, "_spec_examples", []) or [])   # frozen before the first edit
+        gated_examples = e4_proto is not None and os.environ.get("AO_CLI_E4_EXAMPLES") == "1"
+        if gated_examples and not spec_examples:
+            spec_examples = extract_examples(goal)
+        gated_examples = gated_examples and bool(spec_examples)
+        example_cache = {}
         spec_reqs: list[dict] = list(getattr(self, "_spec_reqs", []) or [])
         spec_blocks = 0
         src_snapshot = (snapshot_sources(self.repo) if (restored_state is None and spec_reqs
@@ -1822,10 +1857,36 @@ class CliAgentRunner:
             if not spec_examples or not state.files_edited:
                 return None
             try:
-                return run_examples(state, spec_examples)
+                if not gated_examples:
+                    return run_examples(state, spec_examples)
+                key = workspace_content_hash(state.repo, ignore=state.fingerprint_ignore)
+                if key not in example_cache:
+                    example_cache.clear()
+                    example_cache[key] = run_examples(state, spec_examples)
+                return example_cache[key]
             except Exception as exc:  # noqa: BLE001 - the spec runner must never break the loop
                 self._emit_step(f"[spec] runner error {type(exc).__name__}: {exc}")
                 return None
+
+        if gated_examples:
+            original_probe = e4_probe_fn or run_deterministic_probes
+
+            def e4_probe_fn(repo, contract, edited):
+                report = original_probe(repo, contract, edited)
+                if report.status == "violation":
+                    return report
+                checks = _spec_status() or {}
+                failures = checks.get("failed", [])
+                report.probes_run += checks.get("ran", 0)
+                if failures:
+                    report.status = "violation"
+                    report.violations.extend({
+                        "probe": "task_example", "clause": item["id"],
+                        "detail": f"{item['call']} expected {item['expected']}, got {item['got']}"[:240],
+                    } for item in failures[:4])
+                elif checks.get("passed") != len(spec_examples):
+                    report.status = "incomplete"
+                return report
 
         def _read_key(args: dict) -> tuple | None:
             try:
@@ -2674,6 +2735,13 @@ class CliAgentRunner:
                         f"({info_e4.get('reason')}). Edited: {', '.join(state.files_edited[:8])}."
                     )
 
+            if verified_done and gated_examples and state.files_edited:
+                checked = _spec_status() or {}
+                if checked.get("passed") != len(spec_examples) or checked.get("failed"):
+                    verified_done = False
+                    final_limitations = "Chưa xác minh đủ các ví dụ trong yêu cầu."
+                    final_answer = final_limitations
+                    state.finish_result = {"verification_status": "partially_verified"}
             if not verified_done and self._protected_ok() is not None:
                 final_limitations = f"Tệp kiểm thử được bảo vệ đã bị thay đổi: {self._protected_ok()}"
 

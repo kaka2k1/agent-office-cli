@@ -7,6 +7,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import unicodedata
 from contextlib import closing
 from pathlib import Path
 
@@ -27,7 +28,30 @@ def sessions(args):
     if not path.is_file():
         return []
     with closing(CliSessionStore(path)) as store:
-        return store.list_sessions(repo=args.repo)
+        return store.list_sessions(repo=args.repo, limit=100)
+
+
+def search_key(text):
+    normalized = unicodedata.normalize("NFD", text.casefold().replace("đ", "d"))
+    return "".join(c for c in normalized if not unicodedata.combining(c))
+
+
+def match_sessions(rows, query):
+    """Match only within the caller's repo. Keep recency order for ambiguous searches."""
+    terms = search_key(query).split()
+    matches = []
+    for row in rows:
+        if row["session_id"] == query:
+            return [row]
+        value = search_key(row["session_id"] + " " + row["goal"])
+        if all(term in value for term in terms):
+            matches.append(row)
+    return matches
+
+
+def show_sessions(rows):
+    for row in rows:
+        print(f"{clean(row['session_id'])}  {row['status']}  {clean(row['goal'])[:90]}")
 
 
 def load_current(args, sid):
@@ -45,8 +69,7 @@ def load_current(args, sid):
 def session_info(args, command, sid):
     if command == "/sessions":
         rows = sessions(args)
-        for row in rows:
-            print(f"{row['session_id']}  {row['status']}  {clean(row['goal'])[:90]}")
+        show_sessions(rows)
         if not rows:
             print("Chưa có phiên trong thư mục này.")
         return
@@ -69,6 +92,39 @@ def session_info(args, command, sid):
     else:
         usage = rec["trace"].get("telemetry")
         print(json.dumps(usage, ensure_ascii=False, indent=2) if usage else "Chưa có số liệu model.")
+
+
+def confirm_restore(repo, target):
+    """Restore only the displayed tracked paths from the index, never a wildcard or an implicit pipe."""
+    if not sys.stdin.isatty():
+        print("[/undo] Cần xác nhận trong terminal tương tác.")
+        return
+    git = ["git", "--no-pager", "--literal-pathspecs"]
+    try:
+        diff = subprocess.run(
+            [*git, "diff", "--no-ext-diff", "--no-textconv", "--relative", "--name-only", "-z",
+             "--diff-filter=MTD", "--", "."], cwd=repo, capture_output=True, timeout=10)
+        if diff.returncode:
+            print(clean(os.fsdecode(diff.stderr)))
+            return
+        paths = [os.fsdecode(p) for p in diff.stdout.split(b"\0") if p]
+        if target:
+            paths = [p for p in paths if p == target]
+        if not paths:
+            print("[/undo] Không có thay đổi phù hợp chưa stage.")
+            return
+        print("Các tệp sẽ được khôi phục từ Git index:")
+        for path in paths:
+            print(" ", repr(path))
+        if input("Bỏ thay đổi chưa stage của các tệp này? [y/N] ").strip().lower() not in {"y", "yes"}:
+            print("[/undo] Đã hủy.")
+            return
+        result = subprocess.run([*git, "restore", "--worktree", "--", *paths], cwd=repo, capture_output=True)
+        print("[/undo] Đã khôi phục." if not result.returncode else clean(os.fsdecode(result.stderr)))
+    except (KeyboardInterrupt, EOFError):
+        print("[/undo] Đã hủy.")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"[/undo] {exc}")
 
 
 def changed_paths(repo):
@@ -178,9 +234,22 @@ def input_reader(args, builtins):
                 return
             command, space, prefix = text.partition(" ")
             if not space:
-                for name, (hint, desc) in rows.items():
-                    if name.lower().startswith(command.lower()):
-                        yield Completion(name, start_position=-len(command), display_meta=(hint + "  " + desc).strip())
+                key = search_key(command[1:])
+                candidates = [name for name in rows if key in search_key(name)]
+                candidates.sort(key=lambda name: not search_key(name).startswith("/" + key))
+                for name in candidates:
+                    hint, desc = rows[name]
+                    yield Completion(name, start_position=-len(command), display_meta=(hint + "  " + desc).strip())
+                return
+            if command == "/resume":
+                if command not in options:
+                    try:
+                        options[command] = sessions(args)
+                    except (OSError, sqlite3.Error):
+                        options[command] = []
+                for row in match_sessions(options[command], prefix):
+                    yield Completion(row["session_id"], start_position=-len(prefix),
+                                     display_meta=clean(row["goal"])[:70])
                 return
             if " " in prefix:
                 return
@@ -192,21 +261,24 @@ def input_reader(args, builtins):
                     if args.model and args.model not in choices:
                         choices.append(args.model)
                     options[command] = [(v, "Mặc định" if v == "auto" else "") for v in choices]
-                elif command == "/resume":
-                    try:
-                        options[command] = [(s["session_id"], clean(s["goal"])[:70]) for s in sessions(args)]
-                    except (OSError, sqlite3.Error):
-                        options[command] = []
                 else:
                     hint = rows.get(command, ("", ""))[0]
+                    hint = hint.split(maxsplit=1)[0].strip("<>[]") if hint.strip() else ""
                     if "|" not in hint:
                         return
-                    options[command] = [(x, "") for x in hint.strip("<>").split("|")]
+                    options[command] = [(x, "") for x in hint.split("|") if x]
             for val, detail in options[command]:
-                if val.lower().startswith(prefix.lower()):
+                if search_key(val).startswith(search_key(prefix)):
                     yield Completion(val, start_position=-len(prefix), display_meta=detail)
 
     keys = KeyBindings()
+
+    @keys.add("c-space")
+    def suggest(event):
+        buf = event.current_buffer
+        if not buf.text:
+            buf.insert_text("/")
+        buf.start_completion(select_first=False)
 
     @keys.add("tab")
     def fill(event):

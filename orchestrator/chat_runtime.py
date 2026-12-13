@@ -275,6 +275,7 @@ async def stream_ab_pooled(
             res = final_ev or {"ok": False, "blocked": False, "reply": "Không nhận được phản hồi.", "model": backend.model}
             failed = (not res.get("ok")) and (not res.get("blocked"))
             results[spec["label"]] = {
+                "usage": res.get("usage"),
                 "label": spec["label"],
                 "style": spec["style"],
                 "title": spec["title"],
@@ -370,6 +371,8 @@ async def stream_ab_pooled(
     cand_rows = [
         {
             "label": c["label"],
+            "usage": c.get("usage"),
+            "ok": c.get("ok"),
             "style": c["style"],
             "title": c.get("title", f"Phương án {c['label']}"),
             "content": c["reply"],

@@ -12,6 +12,8 @@ completion / cached tokens, cache hit rate, wall latency and cost (AO_CLI_PRICE_
 from __future__ import annotations
 
 import argparse
+import hashlib
+import tempfile
 import json
 import os
 import re
@@ -152,6 +154,18 @@ def paired_stats(rows: dict) -> dict:
             "ties": len(both) - n, "mcnemar_exact_p": round(p, 4)}
 
 
+def _save_report(out, doc):
+    """Readers see either the previous complete JSON or the new checkpoint."""
+    with tempfile.NamedTemporaryFile("w", dir=out.parent, encoding="utf-8", delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(doc, f, ensure_ascii=False, indent=1)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    tmp.replace(out)
+
+
 def main(argv=None) -> dict:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--model", required=True)
@@ -173,9 +187,24 @@ def main(argv=None) -> dict:
     out = Path(args.out).resolve()
     work = Path(args.workdir or out.with_suffix("")).resolve()
     doc = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else {"rows": {}}
-    doc["meta"] = {"model": args.model, "mode": args.mode, "tasks_file": args.tasks_file,
+    suite_hash = hashlib.sha256(Path(args.tasks_file).read_bytes()).hexdigest()
+    meta = {"tasks_sha256": suite_hash, "seed": os.getenv("AO_CLI_SEED"),
+                   "temperature": os.getenv("AO_CLI_TEMPERATURE"), "model": args.model, "mode": args.mode, "tasks_file": args.tasks_file,
                    "num_ctx": _cli_ollama_context_size(), "repeat": args.repeat,
                    "baseline_num_predict": args.baseline_num_predict, "harness_num_predict_per_call": 2048}
+    if doc["rows"]:
+        previous = doc.get("meta", {})
+        for key, val in meta.items():
+            if key in previous and previous[key] != val:
+                raise ValueError(f"Cannot resume with a different {key}. Choose a separate --out file.")
+        for arm, config in arm_env.items():
+            if arm in doc.get("arm_env", {}) and doc["arm_env"][arm] != config:
+                raise ValueError(f"Cannot change configuration of existing arm {arm}")
+        # Preserve unknown provenance for legacy results rather than relabelling them.
+        for key in ("seed", "temperature", "tasks_sha256"):
+            if key not in previous:
+                meta.pop(key)
+    doc["meta"] = meta
     arms = [args.only] if args.only else ["baseline", "harness"]
     if arm_env:
         arms = [a for a in arms if a != "harness"] + list(arm_env)
@@ -204,7 +233,7 @@ def main(argv=None) -> dict:
         rec["arm"], rec["id"], rec["rep"] = arm, task["id"], rep
         doc["rows"][key] = rec
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+        _save_report(out, doc)
         t = rec["telemetry"]
         print(f"{arm:8s} {task['id']:24s} {'ĐẠT' if rec['grade']['ok'] else 'KHÔNG'} calls={t['calls']} "
               f"in={t['prompt_tokens']} out={t['completion_tokens']} cached={t['cached_prompt_tokens']} "
@@ -212,7 +241,7 @@ def main(argv=None) -> dict:
     doc["paired"] = paired_stats(doc["rows"])
     doc["aggregate"] = {arm: aggregate([r for r in doc["rows"].values() if r["arm"] == arm])
                         for arm in sorted({r["arm"] for r in doc["rows"].values()})}
-    out.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+    _save_report(out, doc)
     print(json.dumps(doc["aggregate"], ensure_ascii=False, indent=1))
     return doc
 

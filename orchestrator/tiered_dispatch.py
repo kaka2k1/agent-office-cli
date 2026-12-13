@@ -1367,6 +1367,13 @@ class _SafeStreamAccumulator:
         return tail, final
 
 
+def _ollama_counts(raw):
+    counts = {dest: raw[key] for key, dest in (
+        ("prompt_eval_count", "prompt_tokens"), ("eval_count", "completion_tokens"))
+        if type(raw.get(key)) is int and raw[key] >= 0}
+    return {"usage": counts} if counts else {}
+
+
 def run_tier1_direct(
     message: str,
     *,
@@ -1422,11 +1429,12 @@ def run_tier1_direct(
         content = str((resp.get("message") or {}).get("content") or "")
         if think:
             content = re.sub(r"<think>.*?(?:</think>|$)", "", content, flags=re.S)
-        return _finalize_tier1_reply(
+        final = _finalize_tier1_reply(
             spec,
             content,
             done_reason=str(resp.get("done_reason") or "stop"),
         )
+        return {**final, **_ollama_counts(resp)}
     except (httpx.HTTPError, ValueError, KeyError, OSError, TimeoutError) as exc:
         return _tier1_error_payload(spec, exc)
 
@@ -1493,8 +1501,10 @@ async def astream_tier1_direct(
             )
 
     try:
+        counts = {}
         if LocalModel.call is not _ORIG_LOCALMODEL_CALL:
             resp = await run_in_threadpool(_call_mock)
+            counts = _ollama_counts(resp)
             acc.done_reason = str(resp.get("done_reason") or "stop")
             full_text = str((resp.get("message") or {}).get("content") or "")
             tokens = re.findall(r"\S+\s*", full_text) or ([full_text] if full_text else [])
@@ -1546,12 +1556,13 @@ async def astream_tier1_direct(
                                 last_beat = time.monotonic()
                                 yield {"type": "heartbeat"}
                         if chunk.get("done"):
+                            counts = _ollama_counts(chunk)
                             break
 
         tail, final = acc.finalize(spec)
         if tail:
             yield {"type": "delta", "delta": tail}
-        yield {"type": "done", **final}
+        yield {"type": "done", **final, **counts}
     except (httpx.HTTPError, ValueError, KeyError, OSError, TimeoutError) as exc:
         err = _tier1_error_payload(spec, exc)
         if err.get("reply") and acc.emitted_len == 0:

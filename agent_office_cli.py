@@ -640,32 +640,83 @@ def _run_learn_command(learn_argv: list[str]) -> int:
     return _emit_learn_error(args, f"Unknown learn subcommand: {args.learn_command}")
 
 
-def _interactive_feedback(args: argparse.Namespace, session_id: str, command: str, note: str = "") -> int:
+_LAST_TURN = {"task": "", "answer": "", "model": "", "session_id": ""}
+
+
+def _sync_remote_feedback(rating: str, *, tag: str = "", note: str = "", session_id: str = "") -> bool:
+    """Best-effort sync of /like, /dislike, /correct to the Admin UI server for centralized RL/DPO collection."""
+    try:
+        home = Path(os.environ.get("AO_CLI_HOME") or (Path.home() / ".agent-office"))
+        sess_path = home / "cli_session.json"
+        if not sess_path.exists():
+            return False
+        sess = json.loads(sess_path.read_text(encoding="utf-8"))
+        auth_url = str(os.environ.get("AO_CLI_AUTH_URL") or sess.get("authUrl") or "").strip().rstrip("/")
+        token = str(sess.get("token") or "").strip()
+        if not auth_url or not token:
+            return False
+        import httpx
+
+        with httpx.Client(timeout=2.0) as client:
+            r = client.post(
+                f"{auth_url}/v1/cli-auth/feedback",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "rating": rating,
+                    "tag": tag or "",
+                    "note": note or "",
+                    "model": _LAST_TURN.get("model") or os.environ.get("AO_CLI_LOCKED_MODEL") or "",
+                    "session_id": session_id or _LAST_TURN.get("session_id") or "",
+                    "task_preview": _LAST_TURN.get("task") or "",
+                    "answer_preview": _LAST_TURN.get("answer") or "",
+                },
+            )
+            return r.status_code == 200
+    except Exception:
+        return False
+
+
+def _interactive_feedback(args: argparse.Namespace, session_id: str | None, command: str, note: str = "") -> int:
     parts = shlex.split(note) if note else []
     tag = parts.pop(0) if parts and parts[0] in FEEDBACK_TAGS else None
     detail = " ".join(parts)
     if command == "/correct":
         rating = "dislike"
+        remote_rating = "correct"
         detail = detail or "Please follow this correction: " + note
+    elif command in ("/like", "/up"):
+        rating = "like"
+        remote_rating = "like"
     else:
-        rating = "like" if command == "/like" else "dislike"
-    db_path = args.session_db or (Path(args.repo).resolve() / ".ao_sessions" / "sessions.db")
-    store = CliSessionStore(db_path)
-    try:
-        row = store.record_feedback(session_id=session_id, rating=rating, tag=tag, note=detail)
-        if command == "/correct":
-            store.record_implicit_reward(
-                session_id=session_id,
-                reward_kind="user_correction",
-                reward=-0.5,
-                details={"tag": tag, "note": detail[:1000]},
-            )
-    except (UnsafeFeedbackError, SessionNotFoundError, ValueError) as exc:
-        print(f"Không ghi được phản hồi: {exc}", file=sys.stderr)
+        rating = "dislike"
+        remote_rating = "dislike"
+    local_ok = False
+    if session_id:
+        db_path = args.session_db or (Path(args.repo).resolve() / ".ao_sessions" / "sessions.db")
+        store = CliSessionStore(db_path)
+        try:
+            store.record_feedback(session_id=session_id, rating=rating, tag=tag, note=detail)
+            if command == "/correct":
+                store.record_implicit_reward(
+                    session_id=session_id,
+                    reward_kind="user_correction",
+                    reward=-0.5,
+                    details={"tag": tag, "note": detail[:1000]},
+                )
+            local_ok = True
+        except (UnsafeFeedbackError, SessionNotFoundError, ValueError) as exc:
+            if not _LAST_TURN.get("task"):
+                print(f"Không ghi được phản hồi: {exc}", file=sys.stderr)
+                return 2
+        finally:
+            store.close()
+    synced = _sync_remote_feedback(remote_rating, tag=tag or "", note=detail, session_id=session_id or "")
+    if not local_ok and not synced:
+        print("Hãy gửi ít nhất một yêu cầu trước khi đánh giá (/like, /dislike, /correct).", file=sys.stderr)
         return 2
-    finally:
-        store.close()
-    print(f"Đã ghi nhận {row['rating']} cho phiên {session_id}.")
+    sync_note = " (đã đồng bộ về Admin UI)" if synced else ""
+    icon = "👍" if remote_rating == "like" else ("✏️" if remote_rating == "correct" else "👎")
+    print(f"{icon} Đã ghi nhận `{remote_rating}`{sync_note}. Cảm ơn bạn đã giúp cải thiện model!")
     return 0
 
 
@@ -679,9 +730,12 @@ _REPL_BUILTINS = {
     "/review [phạm vi]": "Rà soát mã bằng reviewer chỉ đọc",
     "/diff": "Xem thay đổi Git trong thư mục hiện tại",
     "/sessions": "Liệt kê các phiên của thư mục này",
-    "/resume [id]": "Chọn phiên cũ, mặc định dùng phiên gần nhất",
+    "/resume [id hoặc từ khóa]": "Tìm phiên theo ID hoặc nội dung câu hỏi",
+    "/back": "Quay lại phiên trước khi gọi agent hoặc chuyển phiên",
     "/context": "Số tin nhắn và dung lượng ngữ cảnh đã lưu",
-    "/cost, /usage": "Token, chi phí ước tính và thời gian model ghi nhận",
+    "/cost": "Tổng token của lần mở CLI này và số liệu phiên đang chọn",
+    "/usage": "Số liệu model đã lưu của phiên đang chọn",
+    "/undo [tệp]": "Xem và xác nhận bỏ thay đổi chưa stage",
     "/tasks": "Kết quả và thời gian của từng agent con",
     "/model-effort <auto|low|medium|high|xhigh>": "Tên khác của /effort",
     "/auto [task]": "Chế độ tự động (acceptEdits + E4_LEAN), tự sửa & verify",
@@ -787,26 +841,9 @@ def _apply_slash_workflow(
         return (True, None)
 
     if cmd == "/undo":
-        repo = str(Path(args.repo).resolve())
-        target = rest.strip()
-        if target:
-            p = subprocess.run(["git", "-C", repo, "checkout", "--", target], capture_output=True, text=True)
-            print(f"[/undo] Đã khôi phục `{target}`." if p.returncode == 0 else f"[/undo] Lỗi: {p.stderr.strip()}")
-            return (True, None)
-        st = subprocess.run(["git", "-C", repo, "diff", "--name-only"], capture_output=True, text=True)
-        files = [f for f in (st.stdout or "").splitlines() if f.strip()]
-        if not files:
-            print("[/undo] Không có thay đổi chưa commit nào để hoàn tác.")
-            return (True, None)
-        print("[/undo] Các file đã sửa:", ", ".join(files[:10]))
-        if sys.stdin.isatty():
-            ans = input("Hoàn tác toàn bộ thay đổi chưa commit ở trên? [y/N] ").strip().lower()
-            if ans not in ("y", "yes"):
-                print("[/undo] Đã hủy.")
-                return (True, None)
-        p = subprocess.run(["git", "-C", repo, "checkout", "--", "."], capture_output=True, text=True)
-        print("[/undo] Đã hoàn tác toàn bộ thay đổi chưa commit." if p.returncode == 0 else f"[/undo] Lỗi: {p.stderr.strip()}")
-        return (True, None)
+        from orchestrator.cli_repl import confirm_restore
+        confirm_restore(args.repo, rest)
+        return True, None
 
     if cmd == "/auto":
         args.permission_mode = "acceptEdits"
@@ -916,6 +953,10 @@ def _report_cli_usage(result: object, task: str) -> None:
     _SESSION_USAGE["prompt_tokens"] += pt
     _SESSION_USAGE["completion_tokens"] += ct
     _SESSION_USAGE["latency_ms"] += lat
+    _LAST_TURN["task"] = " ".join(str(task or "").split())[:240]
+    _LAST_TURN["answer"] = " ".join(str(getattr(result, "answer", "") or "").split())[:400]
+    _LAST_TURN["model"] = model
+    _LAST_TURN["session_id"] = str(getattr(result, "session_id", "") or "")
     try:
         home = Path(os.environ.get("AO_CLI_HOME") or (Path.home() / ".agent-office"))
         sess_path = home / "cli_session.json"
@@ -938,6 +979,7 @@ def _report_cli_usage(result: object, task: str) -> None:
                     "prompt_tokens": pt,
                     "completion_tokens": ct,
                     "latency_ms": lat,
+                    "counts_complete": bool(tel.get("counts_complete")),
                     "ok": bool(getattr(result, "ok", True)),
                     "task_preview": " ".join(str(task or "").split())[:120],
                 },
@@ -1021,10 +1063,11 @@ def _repl_info(args: argparse.Namespace, command: str) -> bool:
 def _run_interactive(args: argparse.Namespace) -> int:
     """Claude Code-like REPL: follow-up lines continue the same session (resume) until /clear; slash commands."""
     from orchestrator.cli_commands import discover_commands, expand_command
-    from orchestrator.cli_repl import input_reader, load_current, session_info, sessions
+    from orchestrator.cli_repl import input_reader, load_current, match_sessions, session_info, sessions, show_sessions
     _print_repl_banner(args)
     read_line = input_reader(args, _REPL_BUILTINS)
     last_session: str | None = None
+    history: list[tuple[str, bool]] = []
     pending_compact = False
     task_index = 0
     while True:
@@ -1038,16 +1081,37 @@ def _run_interactive(args: argparse.Namespace) -> int:
         if not line:
             continue
         if line in ("/sessions", "/context", "/cost", "/usage", "/tasks"):
+            if line == "/cost":
+                _apply_slash_workflow(args, line, last_session=last_session)
             session_info(args, line, last_session)
             continue
+        if line == "/back":
+            while history:
+                sid, compact = history.pop()
+                if sid != last_session and load_current(args, sid):
+                    last_session, pending_compact = sid, compact
+                    print(f"Đã quay lại phiên {sid}.")
+                    break
+            else:
+                print("Không còn phiên trước. Gõ /sessions để xem danh sách.")
+            continue
         if line.partition(" ")[0] == "/resume":
-            sid = line.partition(" ")[2].strip()
-            if not sid:
+            query = line.partition(" ")[2].strip()
+            rec = load_current(args, query) if query else None
+            if not rec:
                 recent = sessions(args)
-                sid = recent[0]["session_id"] if recent else None
-            rec = load_current(args, sid)
+                matches = match_sessions(recent, query) if query else recent[:1]
+                if len(matches) > 1:
+                    print("Có nhiều phiên phù hợp. Chọn ID bằng /resume <id>.")
+                    show_sessions(matches)
+                    continue
+                rec = matches[0] if matches else None
             if rec:
-                last_session, pending_compact = sid, False
+                sid = rec["session_id"]
+                if last_session != sid:
+                    if last_session:
+                        history.append((last_session, pending_compact))
+                    last_session, pending_compact = sid, False
                 print(f"Đã chọn phiên {sid}. Gửi yêu cầu tiếp theo để tiếp tục.")
             else:
                 print("Không tìm thấy phiên trong thư mục này. Gõ /sessions.")
@@ -1055,6 +1119,8 @@ def _run_interactive(args: argparse.Namespace) -> int:
         if line in {"/quit", "/exit"}:
             break
         if line in {"/clear", "/new"}:
+            if last_session:
+                history.append((last_session, pending_compact))
             last_session = None
             print("Đã bắt đầu hội thoại mới.")
             continue
@@ -1062,8 +1128,8 @@ def _run_interactive(args: argparse.Namespace) -> int:
             pending_compact = last_session is not None
             print("Sẽ tóm tắt hội thoại ở lượt tiếp theo." if pending_compact else "Chưa có hội thoại để tóm tắt.")
             continue
-        if line.partition(" ")[0] in ("/like", "/dislike", "/correct"):
-            if last_session is None:
+        if line.partition(" ")[0] in ("/like", "/dislike", "/correct", "/up", "/down"):
+            if last_session is None and not _LAST_TURN.get("task"):
                 print("Hãy gửi một tác vụ trước khi đánh giá.", file=sys.stderr)
                 continue
             try:
@@ -1093,7 +1159,7 @@ def _run_interactive(args: argparse.Namespace) -> int:
         task_index += 1
         role = args.agent
         args.agent = None
-        previous_session = last_session
+        previous_session, previous_compact = last_session, pending_compact
         follow_up = last_session is not None and not role
         if not follow_up:
             last_session = f"cli-repl-{uuid.uuid4().hex[:12]}"
@@ -1126,7 +1192,12 @@ def _run_interactive(args: argparse.Namespace) -> int:
             nested.extend(["--backend", args.backend])
         code = main([*nested, "--", line])
         if code and not follow_up and not load_current(args, last_session):
-            last_session = previous_session
+            last_session, pending_compact = previous_session, previous_compact
+            continue
+        if role and previous_session:
+            history.append((previous_session, previous_compact))
+            if not args.json:
+                print("Gõ /back để quay lại phiên trước.")
         if code and code not in (1, 75):
             print(f"Task exited with code {code}.", file=sys.stderr)
 
@@ -1570,7 +1641,7 @@ def main(argv: list[str] | None = None) -> int:
         print(result.answer, file=stream)
         if spinner is not None and spinner._enabled:
             step_txt = f" | {spinner.steps_done} bước" if spinner.steps_done else ""
-            print(f"\x1b[2m─ Hoàn tất trong {spinner.elapsed:.1f}s{step_txt} | mode={result.mode} ─\x1b[0m", file=sys.stderr)
+            print(f"\x1b[2m─ Hoàn tất trong {spinner.elapsed:.1f}s{step_txt} | mode={result.mode} │ Gõ /like, /dislike [lý do] hoặc /correct <sửa> để góp ý ─\x1b[0m", file=sys.stderr)
         if args.trace:
             print(
                 f"Trace: {' -> '.join(result.trace.get('layers', []))} | mode={result.mode} | phases={result.loop_phases}",

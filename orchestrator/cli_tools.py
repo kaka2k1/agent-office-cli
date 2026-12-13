@@ -2810,16 +2810,16 @@ def _tool_bash(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
     tests_ran = not _NO_TESTS_RE.search(stdout_text + "\n" + stderr_text)
     _combined_out = stdout_text + "\n" + stderr_text
     _passed_m = re.search(r"\b(\d+)\s+passed\b", _combined_out)
-    if _passed_m:
-        tests_passed: int | None = int(_passed_m.group(1))
-    else:
-        _uni_m = re.search(r"\bRan\s+(\d+)\s+tests?\b", _combined_out)
-        tests_passed = int(_uni_m.group(1)) if (_uni_m and passed) else None
+    from .cli_e4_protocol import unittest_counts
+    uni = unittest_counts(_combined_out) if not _passed_m and passed else None
+    tests_passed: int | None = int(_passed_m.group(1)) if _passed_m else (uni[0] if uni else None)
     _skip_m = re.search(r"\b(\d+)\s+skipped\b", _combined_out)
     _xfail_m = re.search(r"\b(\d+)\s+xfailed\b", _combined_out)
     _err_m = re.search(r"\b(\d+)\s+errors?\b", _combined_out)
     tests_skipped = int(_skip_m.group(1)) if _skip_m else 0
     tests_xfailed = int(_xfail_m.group(1)) if _xfail_m else 0
+    if uni:
+        tests_skipped, tests_xfailed = uni[1:]
     tests_errors = int(_err_m.group(1)) if _err_m else 0
     execution_complete = bool(passed and tests_ran and tests_errors == 0)
     # Receipt = the workspace state this passing result vouches for (hash taken after the run, so a check that writes

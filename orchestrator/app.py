@@ -10,6 +10,7 @@ import base64
 import hashlib
 import json
 import os
+import time
 import sqlite3
 import httpx
 from typing import Literal
@@ -446,6 +447,10 @@ def create_app(office: Office | None = None, start_worker: bool = True,
                 row_t = office.db.one("SELECT title FROM chat_sessions WHERE id=? AND owner_id=?", (chat_id, principal.owner_id))
                 if row_t:
                     chat_title = row_t["title"]
+            request.state.usage_finalized = True
+            from .web_usage import record_web_usage
+            record_web_usage(principal.owner_id, resp_payload, getattr(office.db, "path", ""),
+                             named_operator=principal.is_operator)
             return {
                 "status": "blocked" if resp_payload.get("blocked") else "completed",
                 "finish_reason": "safeguard" if resp_payload.get("blocked") else "stop",
@@ -740,13 +745,73 @@ def create_app(office: Office | None = None, start_worker: bool = True,
             if chat_id is not None and not handed_off:
                 release_chat_inflight(chat_id)
 
+    from .cli_users_admin import CliUserStore, build_cli_users_router
+    _cli_users_db = Path(os.environ.get("AO_CLI_USERS_DB") or (Path.home() / ".agent-office" / "cli_users.db"))
+    _cli_user_store = CliUserStore(_cli_users_db)
+
+    def _record_ui_usage(request: Request, body: ChatIn, resp: Any, elapsed_ms: float) -> None:
+        # Streaming counts arrive at persistence, after the HTTP response opens.
+        # Provider-reported counts already passed through record_web_usage.
+        if getattr(request.state, "usage_finalized", False):
+            return
+        if request.url.path.endswith("/stream") or isinstance(resp, dict) and (
+            resp.get("usage") or any(c.get("usage") for c in resp.get("candidates") or [])
+        ):
+            return
+        try:
+            principal = _resolve_principal(request)
+            uname = getattr(principal, "username", None) or getattr(principal, "user_id", None) or str(principal or "ui_user")
+            data = resp if isinstance(resp, dict) else {}
+            pt = int(data.get("prompt_tokens") or ((len(str(getattr(body, "message", "") or "")) + 3) // 4))
+            ct = int(data.get("completion_tokens") or ((len(str(data.get("reply") or data.get("answer") or "")) + 3) // 4))
+            model = str(data.get("model") or os.environ.get("AO_CLI_LOCKED_MODEL") or "agent-office-ui")
+            ok = bool(data.get("ok", True))
+            preview = " ".join(str(getattr(body, "message", "") or "").split())[:120]
+            _cli_user_store.record_usage(
+                str(uname),
+                source="ui",
+                model=model,
+                prompt_tokens=pt,
+                completion_tokens=ct,
+                latency_ms=elapsed_ms,
+                ok=ok,
+                task_preview=preview,
+            )
+            remote_auth = os.environ.get("AO_CLI_AUTH_URL", "").strip().rstrip("/")
+            internal_key = os.environ.get("AO_USAGE_INTERNAL_KEY", "").strip()
+            if remote_auth and internal_key:
+                import httpx
+                with httpx.Client(timeout=1.5) as c:
+                    c.post(
+                        f"{remote_auth}/v1/cli-auth/usage",
+                        headers={"x-ao-internal-key": internal_key},
+                        json={
+                            "username": str(uname),
+                            "source": "ui",
+                            "model": model,
+                            "prompt_tokens": pt,
+                            "completion_tokens": ct,
+                            "latency_ms": elapsed_ms,
+                            "ok": ok,
+                            "task_preview": preview,
+                        },
+                    )
+        except Exception:
+            pass
+
     @app.post("/api/chat")
     async def tiered_chat(body: ChatIn, request: Request):
-        return await _handle_chat_request(body, request, stream=False)
+        t0 = time.monotonic()
+        resp = await _handle_chat_request(body, request, stream=False)
+        _record_ui_usage(request, body, resp, round((time.monotonic() - t0) * 1000.0, 1))
+        return resp
 
     @app.post("/api/chat/stream")
     async def tiered_chat_stream(body: ChatIn, request: Request):
-        return await _handle_chat_request(body, request, stream=True)
+        t0 = time.monotonic()
+        resp = await _handle_chat_request(body, request, stream=True)
+        _record_ui_usage(request, body, {}, round((time.monotonic() - t0) * 1000.0, 1))
+        return resp
 
     @app.post("/api/chat/feedback")
     def tiered_chat_feedback(body: ChatFeedbackIn, request: Request):
@@ -1285,6 +1350,11 @@ def create_app(office: Office | None = None, start_worker: bool = True,
         office.cancel(tid)
         return {"ok": True}
 
+    @app.get("/api/ui/features")
+    def ui_features():
+        from .route_feedback import is_enabled
+        return {"route_feedback": is_enabled()}
+
     @app.get("/api/agents")
     def agents(request: Request):
         scope = _owner_scope(_resolve_principal(request))
@@ -1350,6 +1420,7 @@ def create_app(office: Office | None = None, start_worker: bool = True,
     from .learn_api import build_router as _learn_router; app.include_router(_learn_router(office))  # [claude test3-d7] IoT platform + learning loop
     from .route_feedback import build_router as _route_fb_router; app.include_router(_route_fb_router(office, _task_or_404))
     from .accounts_admin import build_router as _accounts_admin_router; app.include_router(_accounts_admin_router(office))
+    app.include_router(build_cli_users_router(_cli_user_store))
 
     @app.get("/healthz")
     def healthz():
