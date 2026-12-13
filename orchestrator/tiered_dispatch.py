@@ -237,8 +237,14 @@ def _eval_math_ast(node: ast.AST) -> Decimal:
 
 
 def _try_arithmetic(message: str) -> str | None:
+    plain = re.search(r"[?.!]?\s*chỉ trả lời (?:bằng )?số[.!]?\s*$", message or "", re.I)
+    if plain:
+        message = message[:plain.start()]
     cleaned = re.sub(r"^\s*(?:tính|tinh|calculate|compute|ket qua|kết quả)\s+", "", message or "", flags=re.I)
     cleaned = re.sub(r"(?:\s*(?:bằng bao nhiêu|bang bao nhieu|=|\?|\.)\s*)+$", "", cleaned, flags=re.I).strip()
+    words = {"cộng": "+", "trừ": "-", "nhân": "*", "chia": "/"}
+    cleaned = re.sub(r"(?<=[0-9)])\s+(cộng|trừ|nhân|chia)\s+(?=[0-9(])",
+                     lambda match: words[match[1].lower()], cleaned, flags=re.I)
     if not cleaned or not re.search(r"[+\-×*÷/%]", cleaned):
         return None
     expr = (
@@ -255,7 +261,7 @@ def _try_arithmetic(message: str) -> str | None:
         txt = format(val, "f")
         if "." in txt:
             txt = txt.rstrip("0").rstrip(".")
-        return f"Kết quả là **{txt}**."
+        return txt if plain else f"Kết quả là **{txt}**."
     except ZeroDivisionError:
         return "Không thể chia cho 0."
     except (SyntaxError, ValueError, InvalidOperation, OverflowError):
@@ -1371,6 +1377,7 @@ def run_tier1_direct(
     model_name: str | None = None,
     readonly_sandbox: bool = False,
     timeout: int = 120,
+    think: bool = False,
     max_output_tokens: int | None = None,
     ollama_base_url: str | None = None,
     temperature: float = 0.3,
@@ -1403,7 +1410,7 @@ def run_tier1_direct(
                 "/api/chat",
                 model=spec["model"],
                 stream=False,
-                think=False,
+                think=think,
                 keep_alive="15m",
                 options={
                     "temperature": spec["temperature"],
@@ -1412,9 +1419,12 @@ def run_tier1_direct(
                 },
                 messages=spec["messages"],
             )
+        content = str((resp.get("message") or {}).get("content") or "")
+        if think:
+            content = re.sub(r"<think>.*?(?:</think>|$)", "", content, flags=re.S)
         return _finalize_tier1_reply(
             spec,
-            str((resp.get("message") or {}).get("content") or ""),
+            content,
             done_reason=str(resp.get("done_reason") or "stop"),
         )
     except (httpx.HTTPError, ValueError, KeyError, OSError, TimeoutError) as exc:

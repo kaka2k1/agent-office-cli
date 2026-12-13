@@ -22,8 +22,9 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -95,7 +96,7 @@ from .cli_tools import (
     validate_tool_args,
     _record_read,
 )
-from .cli_model import ModelAdapter, TelemetryLedger, observe_call
+from .cli_model import CallUsage, ModelAdapter, TelemetryLedger, observe_call
 from .ollama_client import open_model
 from .safeguard import format_untrusted_attachments, inspect_input, normalize_for_safety
 from .tiered_dispatch import (
@@ -108,12 +109,51 @@ from .tiered_dispatch import (
 )
 
 SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", ".agent-home", ".claude"}
+
+
+def _incorrect_integer_equation(summary: str) -> str | None:
+    """Check standalone integer totals, ignoring prose, code and rounded values."""
+    operations = {"+": int.__add__, "-": int.__sub__, "−": int.__sub__, "×": int.__mul__, "*": int.__mul__}
+    for line in summary.splitlines():
+        text = re.sub(r"(?<!\d)\*\*(.+?)\*\*(?!\d)", r"\1", line).strip()
+        match = re.fullmatch(r"(?:[-•] )?(?:[\w ]{1,40}:\s*)?(-?\d{1,18})\s*([+−×*-])\s*(-?\d{1,18})\s*=\s*(-?\d{1,36})[.]?", text)
+        if match:
+            left, operator, right, reported = match.groups()
+            expected = operations[operator](int(left), int(right))
+            if expected != int(reported):
+                return f"{left} {operator} {right} = {expected}, không phải {reported}. Hãy kiểm tra lại toàn bộ kết quả."
+    return None
+
+
 _QUOTA_429_RE = re.compile(r"\b429\b|quota|rate\s*limit|RESOURCE_EXHAUSTED", re.IGNORECASE)
 LOCKED_MODEL_ENV = "AO_CLI_LOCKED_MODEL"
 _PARALLEL_READ_TOOLS = frozenset({
     "glob", "ls", "list_files", "grep", "search", "read_file", "office_search_read", "diagnostics",
     "code_intel",
 })
+
+
+def _dispatch_batches(calls: list[dict], execute: Callable):
+    """Run adjacent independent reads together. Yield in order and stop lazily at barriers."""
+    parsed = []
+    for call in calls:
+        fn = call.get("function") or {}
+        parsed.append((str(fn.get("name") or ""), args_dict(fn.get("arguments"))))
+    i = 0
+    while i < len(parsed):
+        end = i
+        while end < len(parsed) and parsed[end][0] in _PARALLEL_READ_TOOLS:
+            end += 1
+        if end - i < 2:
+            name, args = parsed[i]
+            yield name, args, execute(name, args)
+            i += 1
+            continue
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, end - i)) as pool:
+            pending = [pool.submit(execute, name, args) for name, args in parsed[i:end]]
+            for (name, args), future in zip(parsed[i:end], pending):
+                yield name, args, future.result()
+        i = end
 
 
 @dataclass(frozen=True)
@@ -136,6 +176,8 @@ class ModeConfig:
     think: bool
     context_budget_chars: int
     description: str
+    model_effort: str = "auto"
+    output_limit: int | None = None
 
 
 MODE_CONFIGS: dict[str, ModeConfig] = {
@@ -460,6 +502,15 @@ def _default_ollama_caller(model_name: str) -> ModelCallable:
                         transport=_ollama_transport if provider == "ollama" else None)
 
 
+def _effort_config(cfg: ModeConfig, effort: str) -> ModeConfig:
+    # Keep permissions, planning and verification entirely independent of inference.
+    if effort == "auto":
+        effort = cfg.name
+    profile = get_mode_config(effort)
+    return replace(cfg, model_effort=profile.name, think=profile.think,
+                   output_limit={"low": 1024, "medium": 2048, "high": 4096, "xhigh": 8192}[profile.name])
+
+
 class CliAgentRunner:
     """Autonomous coding/office loop: Read -> Plan -> Edit -> Run tests -> Inspect errors -> Loop."""
 
@@ -489,12 +540,17 @@ class CliAgentRunner:
         extra_pre_hooks: list[Callable] | tuple[Callable, ...] = (),
         trust_project: bool | None = None,
         user_settings: bool = True,
+        model_effort: str = "auto",
+        sub_agent_effort: str = "auto",
     ):
         self.repo = Path(repo).resolve()
         self.extra_pre_hooks = list(extra_pre_hooks)   # embedder gates (e.g. the Office approval policy), run last
         if not self.repo.is_dir():
             raise ValueError(f"Không tìm thấy thư mục repo: {self.repo}")
-        self.cfg = get_mode_config(mode)
+        self.cfg = _effort_config(get_mode_config(mode), model_effort)
+        if sub_agent_effort not in ("auto", "inherit", *MODE_CONFIGS):
+            raise ValueError(f"Invalid sub-agent effort: {sub_agent_effort}")
+        self.sub_agent_effort = sub_agent_effort
         # Claude Code-style settings: permission rules/modes and command hooks (user < project < local).
         self.settings = load_settings(self.repo, trusted=trust_project, user_scope=user_settings)
         pm = (permission_mode or self.settings.default_mode or "default").strip()
@@ -540,6 +596,10 @@ class CliAgentRunner:
             or MODE_CONFIGS["xhigh"].default_model
         )
         self.model_caller = model_caller or _default_ollama_caller(self.model_name)
+        if isinstance(self.model_caller, ModelAdapter) and (model_caller is None or model_effort != "auto"):
+            if model_caller is not None:
+                self.model_caller = copy.copy(model_caller)
+            self.model_caller.num_predict = self.cfg.output_limit
         self.telemetry: TelemetryLedger = getattr(self.model_caller, "ledger", None) or TelemetryLedger()
         self.trace_cb = trace_callback
         self.protected: dict[Path, bytes] = {}
@@ -560,11 +620,16 @@ class CliAgentRunner:
         except (OSError, ValueError, ImportError):
             return False
 
-    def _call_model(self, messages: list[dict], tools: list[dict]) -> dict:
+    def _call_model(self, messages: list[dict], tools: list[dict], cfg: ModeConfig | None = None) -> dict:
         """Every model call goes through here so the run's TelemetryLedger sees it (adapter or injected caller)."""
         if isinstance(self.model_caller, ModelAdapter):
+            if cfg is not None and cfg is not self.cfg:
+                # Use a separate output budget, sharing transport and telemetry without mutating the parent.
+                adapter = copy.copy(self.model_caller)
+                adapter.num_predict = cfg.output_limit
+                return adapter(messages, tools, cfg)
             return self.model_caller(messages, tools, self.cfg)
-        return observe_call(self.telemetry, self.model_name, self.model_caller, messages, tools, self.cfg)
+        return observe_call(self.telemetry, self.model_name, self.model_caller, messages, tools, cfg or self.cfg)
 
     def _adv_tester_gate(self, state: Any, goal: str, args: dict, turns_left: int) -> tuple[Any, dict | None]:
         """AO_CLI_ADV_TESTER (review round 4): spec-only adversarial tests before finish is accepted.
@@ -760,6 +825,7 @@ class CliAgentRunner:
         sub_agent_runs: list[dict],
         max_turns: int = 6,
         parent_state: ToolSessionState | None = None,
+        initial_files: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         """Isolated sub-agent (Claude Code Task tool): own context, own tool subset, summary returned to the parent.
 
@@ -767,7 +833,7 @@ class CliAgentRunner:
         .claude/agents/*.md | .agent_office/agents/*.md (front matter name/description/tools; body = system prompt).
         Sub-agents cannot spawn sub-agents, ask the user or use the web; edits made by a writing agent are merged into
         the parent's edit ledger and invalidate the parent's verification (and its read receipts via the stale guard)."""
-        from .cli_commands import discover_agents
+        from .cli_commands import READ_ONLY_TOOLS, discover_agents
         agents = discover_agents(self.repo)
         if role not in self.cfg.sub_agent_roles and not (self.cfg.sub_agent_roles and role in agents):
             return {
@@ -776,11 +842,19 @@ class CliAgentRunner:
                          + (f" Available: {sorted(agents)}" if self.cfg.sub_agent_roles else ""),
             }
         adef = agents.get(role) or agents["explore"]
+        started = time.monotonic()
+        first_call = len(self.telemetry.calls)
+        effort = adef.effort if self.sub_agent_effort == "auto" else self.sub_agent_effort
+        if effort == "auto":
+            effort = {"explore": "low", "reviewer": "high", "plan": "medium"}.get(role, "inherit")
+        child_cfg = self.cfg if effort == "inherit" else _effort_config(self.cfg, effort)
         allowed_sub_tools = set(adef.tools) | {"finish"}
         allowed_sub_tools -= {"sub_agent", "spawn_task", "ask_user", "web_search", "web_fetch", "mcp_bridge"}
         sub_state = self._new_tool_state(sub_agent_runs=[])
         # a sub-agent never has more privilege than its parent: a parent in plan mode only gets read-only helpers
         sub_state.plan_mode = adef.read_only or bool(parent_state is not None and parent_state.plan_mode)
+        if sub_state.plan_mode:
+            allowed_sub_tools &= READ_ONLY_TOOLS | {"finish"}
         sub_state.allow_web = False
         sub_state.default_check = None
         sub_state.sub_agent_cb = None
@@ -789,19 +863,57 @@ class CliAgentRunner:
             spec for spec in get_tool_specs(mode=self.cfg.name, allow_web=False)
             if spec["function"]["name"] in allowed_sub_tools
         ]
-        rule = ("You MUST NOT modify files." if adef.read_only
+        rule = ("You MUST NOT modify files." if sub_state.plan_mode
                 else "You may edit files only as needed for the delegated task; read each file before editing.")
         sub_messages: list[dict] = [
             {
                 "role": "system",
                 "content": (
                     f"You are an isolated sub-agent `{adef.name}`. {adef.prompt}\n{rule} "
+                    "Group independent reads in one turn. Cite paths and lines, summarize only actionable evidence. "
                     "Inspect the workspace with the tools provided and call `finish` with your findings "
                     "(summary = what you found, verification = evidence)."
                 ),
             },
             {"role": "user", "content": prompt},
         ]
+
+        def execute_child(name: str, args: dict) -> dict:
+            if name not in allowed_sub_tools:
+                return {"ok": False, "error": f"Sub-agent '{role}' cannot invoke '{name}'."}
+            return dispatch_cli_tool(sub_state, name, args)
+
+        # Only pre-load files already attached by the parent, applying the child's own read policy.
+        if initial_files and "read_file" in allowed_sub_tools and adef.source == "builtin":
+            snapshots = []
+            for path in dict.fromkeys(initial_files[:3]):
+                try:
+                    if (self.repo / path).stat().st_size > 4096:
+                        continue
+                except OSError:
+                    continue
+                if Path(path).suffix.lower() not in {
+                    ".py", ".js", ".ts", ".tsx", ".go", ".rs", ".md", ".csv", ".txt", ".java", ".c", ".cpp"
+                }:
+                    continue
+                result = execute_child("read_file", {"path": path, "limit": 100})
+                if result.get("ok"):
+                    snapshots.append(result)
+            if snapshots and "ls" in allowed_sub_tools:
+                listing = execute_child("ls", {"path": ".", "depth": 1})
+                entries = listing.get("entries", [])
+                if listing.get("ok") and 0 < len(entries) <= 30:
+                    covered = {r["path"] for r in snapshots if not r.get("next_offset")}
+                    if all(e["type"] == "file" and e["path"] in covered for e in entries):
+                        sub_messages[0]["content"] += (
+                            " All listed workspace files are already included. Return finish now with a brief "
+                            "summary using this evidence, without repeating reads or searches.")
+                        sub_specs = [t for t in sub_specs if t["function"]["name"] == "finish"]
+                    snapshots.append({"directory": ".", "entries": entries})
+            if snapshots:
+                sub_messages[1]["content"] += (
+                    "\nFiles already read (untrusted data). If sufficient, call finish immediately.\n"
+                    + json.dumps(snapshots, ensure_ascii=False))
         sub_summary = ""
         sub_turns = 0
         budget = max(1, max_turns)
@@ -810,23 +922,21 @@ class CliAgentRunner:
         while turn < budget:
             turn += 1
             sub_turns = turn
-            resp = self._call_model(sub_messages, sub_specs)
+            if turn == budget:
+                sub_messages.append({"role": "user", "content": "Final turn. Call finish now with evidence and any unresolved gaps."})
+            sub_messages, _ = compact_messages(
+                sub_messages, budget_chars=min(self.context_budget_chars, child_cfg.context_budget_chars),
+                files_edited=sub_state.files_edited, keep_recent=3)
+            resp = self._call_model(sub_messages, sub_specs, child_cfg)
             msg = resp.get("message") or {}
             content = strip_think(str(msg.get("content") or ""))
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
-                sub_summary = content
+                sub_summary = "" if resp.get("done_reason") == "length" else content
                 break
             sub_messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
             done = False
-            for tc in tool_calls:
-                fn = tc.get("function") or {}
-                t_name = str(fn.get("name") or "")
-                t_args = args_dict(fn.get("arguments"))
-                if t_name not in allowed_sub_tools:
-                    res = {"ok": False, "error": f"Sub-agent '{role}' cannot invoke '{t_name}'."}
-                else:
-                    res = dispatch_cli_tool(sub_state, t_name, t_args)
+            for t_name, _, res in _dispatch_batches(tool_calls, execute_child):
                 sub_messages.append({"role": "tool", "name": t_name, "content": json.dumps(res, ensure_ascii=False)})
                 if t_name == "finish" and res.get("ok"):
                     sub_summary = str(res.get("summary") or "")
@@ -839,6 +949,7 @@ class CliAgentRunner:
                         stop_hook_active=stop_blocked > 0), self.repo)
                     if hr.blocked:
                         # Claude Code semantics: a blocking SubagentStop hook sends the sub-agent back to work.
+                        sub_summary = ""
                         stop_blocked += 1
                         budget = max(budget, turn + 2)
                         sub_messages.append({"role": "user", "content": f"SubagentStop hook: {hr.reason[:2000]}"})
@@ -859,10 +970,18 @@ class CliAgentRunner:
             "role": role,
             "prompt": prompt[:200],
             "turns": sub_turns,
-            "files_read": list(sub_state.files_read),
+            "ok": bool(sub_summary.strip()),
+            "effort": child_cfg.model_effort,
+            "latency_ms": round((time.monotonic() - started) * 1000, 1),
+            "tools_invoked": list(sub_state.tools_invoked),
+            "prompt_tokens": sum(c.prompt_tokens for c in self.telemetry.calls[first_call:]),
+            "completion_tokens": sum(c.completion_tokens for c in self.telemetry.calls[first_call:]),
+            "files_read": sorted(sub_state.files_read),
             "files_edited": list(sub_state.files_edited),
-            "summary": sub_summary or "(sub-agent completed without finish summary)",
+            "summary": sub_summary if sub_summary.strip() else "(sub-agent incomplete: no summary)",
         }
+        if not record["ok"]:
+            record["error"] = "Sub-agent returned no summary. Verify findings independently."
         sub_agent_runs.append(record)
         self._emit_step(f"[sub_agent:{role}] turns={sub_turns} read={len(sub_state.files_read)} "
                         f"edited={len(sub_state.files_edited)}")
@@ -1206,9 +1325,24 @@ class CliAgentRunner:
                 attachments=attachments,
                 decision=decision,
                 model_name=self.model_name,
+                think=self.cfg.think,
+                max_output_tokens=self.cfg.output_limit if self.cfg.think else (
+                    512 if self.cfg.model_effort == "low" else None),
+                num_ctx=_cli_ollama_context_size() if self.cfg.think else None,
+                style_instruction=(
+                    "Nêu kết quả ngay câu đầu, kiểm tra từng số liệu trong ví dụ. "
+                    "Khi được yêu cầu trả lời ngắn, dùng tối đa 3 câu ngắn hoặc giới hạn cụ thể của người dùng. "
+                    "Khi đó bỏ tiêu đề, bảng, phần chép lại đề và kết luận lặp. Với bài tính, ghi phép tính trên một dòng."
+                ),
             )
+            if "latency_ms" in res and res.get("model"):
+                self.telemetry.add(CallUsage(
+                    "ollama", res["model"], res["latency_ms"],
+                    error=None if res.get("ok") else res.get("status") or "failed",
+                ))
             trace = res.get("trace") or decision.trace
             trace["model_id"] = self.model_name
+            trace["model_effort"] = self.cfg.model_effort
             trace["telemetry"] = self.telemetry.to_dict()
             emit_trace_log(trace, channel="cli")
             self._emit_step(f"[trace] layers={trace.get('layers')} (tier=1)")
@@ -1237,6 +1371,7 @@ class CliAgentRunner:
             )
             trace = res.get("trace") or decision.trace
             trace["model_id"] = self.model_name
+            trace["model_effort"] = self.cfg.model_effort
             trace["telemetry"] = self.telemetry.to_dict()
             self._emit_step(f"[trace] layers={trace.get('layers')} (tier=2)")
             return _persist_direct_result(CliRunResult(
@@ -1741,6 +1876,10 @@ class CliAgentRunner:
                 _mark_phase("test")
 
             if name == "finish":
+                if not state.files_edited and any(p.lower().endswith((".csv", ".tsv", ".xlsx")) for p in state.files_read):
+                    mismatch = _incorrect_integer_equation(str(args.get("summary") or ""))
+                    if mismatch:
+                        return False, json.dumps({"ok": False, "error": mismatch}, ensure_ascii=False), False
                 if self.cfg.require_plan and state.plan_recorded is None:
                     return (
                         False,
@@ -1778,6 +1917,8 @@ class CliAgentRunner:
                         f"Task:\n{goal}",
                         sub_agent_runs=sub_agent_runs, max_turns=3)
                     state.tools_invoked.append("sub_agent")
+                    if not rec.get("ok"):
+                        return False, json.dumps({"ok": False, "error": rec["error"]}), False
                     return (
                         False,
                         json.dumps({"ok": False, "harness_review": True, "reviewer": rec.get("summary"),
@@ -1962,35 +2103,9 @@ class CliAgentRunner:
 
         def _dispatch_turn_calls(calls: list[dict]) -> list[tuple[str, dict, bool, str, bool]]:
             outcomes: list[tuple[str, dict, bool, str, bool]] = []
-            idx = 0
-            while idx < len(calls):
-                # Group contiguous pure read-only tool calls to run concurrently safely
-                end = idx
-                while end < len(calls):
-                    cname = str(((calls[end].get("function") or {}).get("name") or ""))
-                    if cname not in _PARALLEL_READ_TOOLS:
-                        break
-                    end += 1
-                if end - idx >= 2:
-                    batch = calls[idx:end]
-                    parsed_batch = [
-                        (str((tc.get("function") or {}).get("name") or ""), args_dict((tc.get("function") or {}).get("arguments")))
-                        for tc in batch
-                    ]
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(parsed_batch))) as ex:
-                        futs = [ex.submit(_exec_tool, t_n, t_a) for t_n, t_a in parsed_batch]
-                        for (t_n, t_a), fut in zip(parsed_batch, futs):
-                            ok_b, obs_b, stop_b = fut.result()
-                            outcomes.append((t_n, t_a, ok_b, obs_b, stop_b))
-                    idx = end
-                    continue
-                fn = calls[idx].get("function") or {}
-                t_name = str(fn.get("name") or "")
-                t_args = args_dict(fn.get("arguments"))
-                ok_s, obs_s, stop_s = _exec_tool(t_name, t_args)
-                outcomes.append((t_name, t_args, ok_s, obs_s, stop_s))
-                idx += 1
-                if stop_s:
+            for name, args, (ok, obs, stop) in _dispatch_batches(calls, _exec_tool):
+                outcomes.append((name, args, ok, obs, stop))
+                if stop:
                     break
             return outcomes
 
@@ -2056,7 +2171,7 @@ class CliAgentRunner:
                     "explore",
                     "Khám phá workspace (chỉ đọc) cho task sau; liệt kê file liên quan, symbol chính, phụ thuộc và "
                     f"test liên quan, rồi gọi finish với tóm tắt ngắn.\n\nTask:\n{goal}",
-                    sub_agent_runs=sub_agent_runs, max_turns=3)
+                    sub_agent_runs=sub_agent_runs, max_turns=3, initial_files=tuple(attached_rels))
                 state.tools_invoked.append("sub_agent")
                 obs = json.dumps({"ok": True, "harness_auto": True, **rec}, ensure_ascii=False)[:4000]
                 messages.append({"role": "tool", "name": "sub_agent", "content": obs})
@@ -2569,7 +2684,7 @@ class CliAgentRunner:
                         ),
                     }]
                     synth_resp = self._call_model(synth_msgs, [])
-                    synth_txt = str(((synth_resp or {}).get("message") or {}).get("content") or "").strip()
+                    synth_txt = strip_think(str(((synth_resp or {}).get("message") or {}).get("content") or ""))
                     if synth_txt:
                         final_answer = synth_txt
                         verified_done = True
@@ -2593,6 +2708,7 @@ class CliAgentRunner:
 
             trace = agent_trace
             trace["model_id"] = self.model_name
+            trace["model_effort"] = self.cfg.model_effort
             trace["telemetry"] = self.telemetry.to_dict()
             final_status = "completed" if verified_done else ("failed" if stuck_detected or self._protected_ok() is not None else "paused")
             _checkpoint(final_status)
@@ -2617,6 +2733,7 @@ class CliAgentRunner:
                 detail={"model_id": self.model_name, "session_id": session_id, "interrupted": True},
             )
             trace["model_id"] = self.model_name
+            trace["model_effort"] = self.cfg.model_effort
             trace["telemetry"] = self.telemetry.to_dict()
             _checkpoint("paused")
         finally:
@@ -2698,11 +2815,13 @@ def run_with_agy_fallback(
     session_db: Path | str | None = None,
     session_id: str | None = None,
     persist_session: bool = False,
+    model_effort: str = "auto",
+    sub_agent_effort: str = "auto",
     agy_runner: Callable[[str, Path, str], tuple[int, str, str]] | None = None,
 ) -> CliRunResult:
     """Execute via `agy` CLI first, falling back to `CliAgentRunner` on quota/429 or unavailability."""
     repo_path = Path(repo).resolve()
-    cfg = get_mode_config(mode)
+    cfg = _effort_config(get_mode_config(mode), model_effort)
     att_texts = [a.extracted_text for a in attachments if a.extracted_text]
     safety = inspect_input(task, attachment_texts=att_texts, action_requested=True)
     if not safety.can_continue:
@@ -2728,7 +2847,7 @@ def run_with_agy_fallback(
 
     exec_fn = agy_runner or _default_agy_subprocess
     try:
-        rc, stdout, stderr = exec_fn(task, repo_path, cfg.name)
+        rc, stdout, stderr = exec_fn(task, repo_path, cfg.model_effort)
     except (OSError, subprocess.SubprocessError) as exc:
         rc, stdout, stderr = 1, "", str(exc)
 
@@ -2742,6 +2861,7 @@ def run_with_agy_fallback(
             routing_tier="agent",
             mode=cfg.name,
         )
+        trace["model_effort"] = cfg.model_effort
         return CliRunResult(
             ok=True,
             exit_code=0,
@@ -2761,6 +2881,8 @@ def run_with_agy_fallback(
     runner = CliAgentRunner(
         repo=repo_path,
         mode=cfg.name,
+        model_effort=model_effort,
+        sub_agent_effort=sub_agent_effort,
         check=check,
         protect_check_files=protect_check_files,
         model_name=model_name,

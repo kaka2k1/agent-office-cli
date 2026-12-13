@@ -373,6 +373,12 @@ class ModelAdapter:
                    "max_tokens": self.num_predict}
         if seed != "":
             payload["seed"] = int(seed)
+        # Some compatible endpoints reject reasoning parameters entirely. Opt in per deployment.
+        effort = getattr(cfg, "model_effort", "auto")
+        if os.environ.get("AO_CLI_OPENAI_REASONING") == "1" and effort in ("low", "medium", "high", "xhigh"):
+            payload["reasoning_effort"] = effort
+            payload["max_completion_tokens"] = payload.pop("max_tokens")
+            payload.pop("temperature", None)
         if oa_tools:
             payload["tools"] = oa_tools
         headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
@@ -442,8 +448,11 @@ class ModelAdapter:
                                       retries=attempts - 1, error=f"{type(exc).__name__}: {str(exc)[:160]}")
                     self.ledger.add(usage)
                     if _is_maintenance_failure(exc, status):
+                        message = DEFAULT_MAINTENANCE_MSG
+                        if transient and attempts > 1:
+                            message += f" Đã hết số lần thử sau {attempts} lần gọi."
                         raise ModelMaintenanceError(
-                            DEFAULT_MAINTENANCE_MSG, status=status or 503, attempts=attempts
+                            message, status=status or 503, attempts=attempts
                         ) from exc
                     kind = "lỗi tạm thời, đã hết số lần thử" if transient else "lỗi không thử lại"
                     raise ModelCallError(f"{kind} ({status or type(exc).__name__}) sau {attempts} lần gọi",

@@ -8,9 +8,12 @@ Provides fast (< 2 ms) local classification without GPU or external ML dependenc
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+import sys
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -515,11 +518,62 @@ _BUNDLE_LOCK = threading.Lock()
 _DEFAULT_BUNDLE: ClassifierBundle | None = None
 
 
+def _load_cached_bundle() -> ClassifierBundle:
+    """Reuse fitted weights across CLI processes, keyed by code and training examples."""
+    try:
+        digest = hashlib.sha256(Path(__file__).read_bytes())
+        digest.update(Path(__file__).with_name("safeguard.py").read_bytes())
+        digest.update(json.dumps(_load_dev_exemplars()).encode())
+        digest.update(sys.version.encode())
+        root = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache") / "agent-office"
+        path = root / f"classifier-{digest.hexdigest()}.json"
+    except (OSError, RuntimeError):
+        return build_default_bundle()
+
+    def restore(data, labels, name):
+        model = TfidfSoftmaxClassifier(labels, model_name=name)
+        model.vocab, model.idf, model.weights, model.bias = data
+        size = len(model.vocab)
+        if (not size or any(type(index) is not int for index in model.vocab.values())
+                or sorted(model.vocab.values()) != list(range(size))
+                or len(model.idf) != size or len(model.bias) != len(labels)
+                or len(model.weights) != len(labels) or any(len(row) != size for row in model.weights)):
+            raise ValueError("Invalid classifier dimensions")
+        for vector in [model.idf, model.bias, *model.weights]:
+            if not isinstance(vector, list) or not all(map(math.isfinite, vector)):
+                raise ValueError("Invalid classifier data")
+        model.fitted = True
+        return model
+
+    try:
+        intent, safety = json.loads(path.read_bytes())
+        return ClassifierBundle(
+            intent_clf=restore(intent, INTENT_LABELS, "tfidf_logreg_intent_v1"),
+            safety_clf=restore(safety, SAFETY_LABELS, "tfidf_logreg_safety_v1"),
+            train_ms=0.0,
+        )
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+        pass
+
+    bundle = build_default_bundle()
+    data = [[m.vocab, m.idf, m.weights, m.bias] for m in (bundle.intent_clf, bundle.safety_clf)]
+    try:
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.TemporaryDirectory(dir=root) as directory:
+            temp = Path(directory) / "weights.json"
+            with temp.open("wb") as stream:
+                stream.write(json.dumps(data).encode())
+            temp.replace(path)
+    except OSError:
+        pass  # Read-only environments still classify normally.
+    return bundle
+
+
 def get_default_bundle() -> ClassifierBundle:
     global _DEFAULT_BUNDLE
     with _BUNDLE_LOCK:
         if _DEFAULT_BUNDLE is None:
-            _DEFAULT_BUNDLE = build_default_bundle()
+            _DEFAULT_BUNDLE = _load_cached_bundle()
         return _DEFAULT_BUNDLE
 
 

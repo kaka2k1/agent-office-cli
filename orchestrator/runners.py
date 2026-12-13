@@ -24,8 +24,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .core import ROOT, Office
-from .operator_auth import agent_env  # noqa: F401  (done_check/worker path; ClaudeRunner uses sandbox env)
-from .sandbox import SandboxUnavailable, prepare_agent_run
+
+
+def agent_env(base: dict | None = None, **extra: str) -> dict:
+    """Keep the public export without loading FastAPI during CLI startup."""
+    from .operator_auth import agent_env as filtered_env
+    return filtered_env(base, **extra)
 
 
 @dataclass
@@ -200,6 +204,7 @@ class ClaudeRunner:
         if resume:
             cmd += ["--resume", resume]
         # [claude A2] env allowlist + HOME riêng + (AO_SANDBOX) bwrap; xem orchestrator/sandbox.py
+        from .sandbox import SandboxUnavailable, prepare_agent_run
         try:
             cmd, env, iso_note = prepare_agent_run(
                 cmd, ctx.workspace, ctx.office.workspaces, t["id"], prof,

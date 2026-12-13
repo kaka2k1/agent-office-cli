@@ -98,6 +98,7 @@ class AgentDef:
     prompt: str
     tools: frozenset[str] = field(default_factory=lambda: READ_ONLY_TOOLS)
     source: str = "builtin"
+    effort: str = "auto"
 
     @property
     def read_only(self) -> bool:
@@ -138,8 +139,11 @@ def discover_agents(repo: Path) -> dict[str, AgentDef]:
                 tools = {_CC_TO_HARNESS.get(t.strip(), t.strip()) for t in tools_raw.split(",") if t.strip()}
             else:
                 tools = set(READ_ONLY_TOOLS)
+            effort = meta.get("effort", "auto").lower()
+            if effort not in ("low", "medium", "high", "xhigh", "inherit"):
+                effort = "auto"
             agents[name] = AgentDef(name=name, description=(meta.get("description") or "")[:300], prompt=body.strip(),
-                                    tools=frozenset(tools), source=str(f))
+                                    tools=frozenset(tools), source=str(f), effort=effort)
     return agents
 
 

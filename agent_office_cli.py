@@ -109,7 +109,7 @@ def _run_codex_backend(args: argparse.Namespace, task: str, check: str) -> int:
     argv = [
         codex, "--ask-for-approval", "never", "exec", "--sandbox", "workspace-write",
         "--ephemeral", "--ignore-user-config", "--json", "--cd", str(repo),
-        "-c", f'model_reasoning_effort="{args.mode}"',
+        "-c", f'model_reasoning_effort="{args.mode if args.model_effort == "auto" else args.model_effort}"',
         "-c", "sandbox_workspace_write.network_access=false", "-",
     ]
     prompt = (
@@ -176,6 +176,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode", "--effort", dest="mode", choices=tuple(MODE_CONFIGS.keys()), default="medium",
         help=f"Chế độ thực thi ({mode_help})",
     )
+    parser.add_argument("--model-effort", choices=("auto", *MODE_CONFIGS), default="auto",
+                        help="Mức suy luận của model, độc lập với --mode (auto theo mode)")
+    parser.add_argument("--sub-agent-effort", choices=("auto", "inherit", *MODE_CONFIGS), default="auto",
+                        help="Agent con: auto theo vai trò, inherit theo model chính hoặc chọn mức cụ thể")
     parser.add_argument(
         "--check", default="", help="Lệnh kiểm thử chạy xác minh sau chỉnh sửa"
     )
@@ -291,6 +295,8 @@ _TASK_VALUE_OPTIONS = {
     "--repo",
     "--mode",
     "--effort",
+    "--model-effort",
+    "--sub-agent-effort",
     "--check",
     "--attach",
     "--protect-check-file",
@@ -667,6 +673,8 @@ _REPL_BUILTINS = {
     "/goal <task>": "Chế độ chạy kỹ tới khi đạt mục tiêu (mode=high, max_loops>=8)",
     "/boost [task]": "Chế độ suy luận sâu tối đa (mode=xhigh) cho bài khó",
     "/grill-me [topic]": "Hỏi ngược làm rõ yêu cầu & thiết kế trước khi code",
+    "/effort <auto|low|medium|high|xhigh>": "Chọn mức suy luận của model chính",
+    "/sub-agent-effort <auto|inherit|low|medium|high|xhigh>": "Chọn mức suy luận của agent con",
     "/mode <low|medium|high|xhigh>": "Đổi độ sâu suy luận trong phiên hiện tại",
     "/sandbox <bwrap|auto|off>": "Xem hoặc đổi chế độ sandbox",
     "/status": "Xem trạng thái phiên (mode, permission, sandbox, version)",
@@ -743,6 +751,15 @@ def _apply_slash_workflow(
             f"[GRILL_ME] Không sửa file. Hãy đặt 3–5 câu hỏi sắc bén nhất để làm rõ yêu cầu, điều kiện biên và trade-off thiết kế cho: {topic}",
         )
 
+    if cmd in ("/effort", "/model-effort", "/sub-agent-effort"):
+        child = cmd == "/sub-agent-effort"
+        attr = "sub_agent_effort" if child else "model_effort"
+        choices = ["auto", *MODE_CONFIGS] + (["inherit"] if child else [])
+        if rest in choices:
+            setattr(args, attr, rest)
+        print(f"[{cmd}] {getattr(args, attr, 'auto')} (chọn {', '.join(choices)})")
+        return True, None
+
     if cmd == "/mode":
         valid = ("low", "medium", "high", "xhigh")
         if rest not in valid:
@@ -764,7 +781,8 @@ def _apply_slash_workflow(
 
     if cmd == "/status":
         print(
-            f"version=v{CLI_VERSION} | mode={args.mode} | permission={args.permission_mode or 'default'} | "
+            f"version=v{CLI_VERSION} | mode={args.mode} | "
+            f"effort={getattr(args, 'model_effort', 'auto')} | sub-agent={getattr(args, 'sub_agent_effort', 'auto')} | permission={args.permission_mode or 'default'} | "
             f"sandbox={args.sandbox or os.environ.get('AO_CLI_SANDBOX', 'bwrap')} | "
             f"E4_LEAN={os.environ.get('AO_CLI_E4_PROTOCOL', '0')}/{os.environ.get('AO_CLI_LEAN_TOOLS', '0')} | "
             f"session={last_session or '(new)'} | repo={Path(args.repo).resolve()}"
@@ -897,6 +915,7 @@ def _run_interactive(args: argparse.Namespace) -> int:
             if pending_compact:
                 nested.append("--compact")
                 pending_compact = False
+        nested.extend(["--model-effort", args.model_effort, "--sub-agent-effort", args.sub_agent_effort])
         for name, value in (("--check", args.check), ("--session-db", args.session_db), ("--model", args.model),
                             ("--context-budget", args.context_budget), ("--max-loops", args.max_loops),
                             ("--sandbox", args.sandbox), ("--permission-mode", args.permission_mode)):
@@ -1244,7 +1263,8 @@ def main(argv: list[str] | None = None) -> int:
             def trace_cb(msg: str) -> None:   # one JSON event per harness step on stdout (headless consumers)
                 print(json.dumps({"type": "step", "message": msg}, ensure_ascii=False), flush=True)
             print(json.dumps({"type": "system", "subtype": "init", "repo": str(Path(args.repo).resolve()),
-                              "mode": args.mode, "model": args.model, "permission_mode": args.permission_mode},
+                              "mode": args.mode, "model": args.model, "permission_mode": args.permission_mode,
+                              "model_effort": args.model_effort, "sub_agent_effort": args.sub_agent_effort},
                              ensure_ascii=False), flush=True)
         else:
             use_spinner = not getattr(args, "json", False) and os.environ.get("AO_CLI_NO_SPINNER", "") != "1"
@@ -1265,6 +1285,8 @@ def main(argv: list[str] | None = None) -> int:
             runner = CliAgentRunner(
                 repo=args.repo,
                 mode=args.mode,
+                model_effort=args.model_effort,
+                sub_agent_effort=args.sub_agent_effort,
                 check=check,
                 protect_check_files=args.protect_check_file,
                 model_name=args.model,
@@ -1284,6 +1306,8 @@ def main(argv: list[str] | None = None) -> int:
                 task,
                 repo=args.repo,
                 mode=args.mode,
+                model_effort=args.model_effort,
+                sub_agent_effort=args.sub_agent_effort,
                 check=check,
                 protect_check_files=args.protect_check_file,
                 attachments=attachments,
@@ -1302,6 +1326,8 @@ def main(argv: list[str] | None = None) -> int:
             runner = CliAgentRunner(
                 repo=args.repo,
                 mode=args.mode,
+                model_effort=args.model_effort,
+                sub_agent_effort=args.sub_agent_effort,
                 check=check,
                 protect_check_files=args.protect_check_file,
                 model_name=args.model,

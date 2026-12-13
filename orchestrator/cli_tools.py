@@ -3208,6 +3208,8 @@ def _tool_sub_agent(state: ToolSessionState, args: dict[str, Any]) -> dict[str, 
     role = args["role"]
     prompt = args["prompt"]
     result = state.sub_agent_cb(role, prompt)
+    if isinstance(result, dict) and result.get("ok") is False:
+        return {"ok": False, "role": role, "result": result, "error": result.get("error")}
     return {"ok": True, "role": role, "result": result}
 
 

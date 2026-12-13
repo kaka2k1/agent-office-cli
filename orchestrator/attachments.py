@@ -24,7 +24,6 @@ from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
 import httpx
-from fastapi import HTTPException
 
 from .core import ROOT
 
@@ -69,6 +68,7 @@ class ExtractedAttachment:
 
 
 def check_source_text(text: str, empty_message: str) -> str:
+    from fastapi import HTTPException
     if len(text.encode("utf-16-le")) // 2 > MAX_SOURCE_CHARS:
         raise HTTPException(413, "Văn bản vượt giới hạn 20.000 ký tự.")
     if not text.strip():
@@ -119,6 +119,7 @@ def _docx_body_text(body: ElementTree.Element, ns: str) -> str:
 
 
 def extract_docx_text(data: bytes | bytearray) -> str:
+    from fastapi import HTTPException
     xml_limit = 2 * 1024 * 1024
     with BytesIO(data) as package:
         try:
@@ -145,6 +146,7 @@ def extract_docx_text(data: bytes | bytearray) -> str:
 
 
 def extract_xlsx_text(data: bytes | bytearray) -> str:
+    from fastapi import HTTPException
     try:
         from defusedxml.common import DefusedXmlException
         from openpyxl import DEFUSEDXML, load_workbook
@@ -234,6 +236,7 @@ def _ipynb_cell_outputs(outputs: object) -> list[str]:
 
 
 def extract_ipynb_text(data: bytes | bytearray) -> str:
+    from fastapi import HTTPException
     try:
         raw_text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -309,6 +312,7 @@ def _pptx_xml_text(root: ElementTree.Element) -> str:
 
 
 def _parse_xml_part(archive: ZipFile, member_name: str, xml_limit: int) -> ElementTree.Element:
+    from fastapi import HTTPException
     with archive.open(member_name) as part:
         xml = part.read(xml_limit + 1)
     if len(xml) > xml_limit:
@@ -317,6 +321,7 @@ def _parse_xml_part(archive: ZipFile, member_name: str, xml_limit: int) -> Eleme
 
 
 def extract_pptx_text(data: bytes | bytearray) -> str:
+    from fastapi import HTTPException
     xml_limit = 2 * 1024 * 1024
     sections: list[str] = []
     try:
@@ -398,6 +403,7 @@ def extract_pptx_text(data: bytes | bytearray) -> str:
 
 def normalize_image_for_vision(data: bytes | bytearray, *, max_dim: int = 1600) -> str:
     """Validate PNG/JPEG/WebP image and normalize it to a bounded PNG base64 string for VLMs."""
+    from fastapi import HTTPException
     from PIL import Image, ImageOps, UnidentifiedImageError
 
     try:
@@ -438,6 +444,7 @@ def _ocr_lang_arg(executable: str, language_options: list[str]) -> str:
 
 
 def extract_image_ocr(data: bytes | bytearray, *, timeout: float = 15, allow_empty: bool = False) -> str:
+    from fastapi import HTTPException
     from PIL import Image, ImageOps, UnidentifiedImageError
 
     bundled = ROOT / ".ocr-runtime" / "usr"
@@ -502,6 +509,7 @@ def extract_image_ocr(data: bytes | bytearray, *, timeout: float = 15, allow_emp
 
 
 def _pdf_ocr_pages(original: Path, pages: list[str]) -> str:
+    from fastapi import HTTPException
     missing = {number for number, text in enumerate(pages, start=1) if not text.strip()}
     if len(missing) > 6:
         raise HTTPException(413, "PDF có hơn 6 trang cần OCR. Hãy chia PDF thành các tệp nhỏ hơn.")
@@ -544,6 +552,7 @@ def _pdf_ocr_pages(original: Path, pages: list[str]) -> str:
 
 
 def extract_pdf_text(data: bytes | bytearray, *, max_pages: int | None = None) -> str:
+    from fastapi import HTTPException
     if not data.startswith(b"%PDF-"):
         raise HTTPException(422, "Tệp không có định dạng PDF hợp lệ.")
     max_output_bytes = MAX_SOURCE_CHARS * 4 + 1
@@ -587,6 +596,7 @@ def parse_chat_attachments(
     max_images: int | None = None,
 ) -> list[ExtractedAttachment]:
     """Decode and extract bounded file/image attachments sent to /api/chat."""
+    from fastapi import HTTPException
     if not raw_items:
         return []
     if not isinstance(raw_items, list) or len(raw_items) > max_files:
