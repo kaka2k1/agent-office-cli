@@ -60,6 +60,7 @@ SKIP_DIRS: frozenset[str] = frozenset({
     ".agent-home",
     ".claude",
     ".ao_checkpoints",
+    ".ao_sessions",
 })
 
 FORBIDDEN_FILENAMES: frozenset[str] = frozenset({

@@ -502,6 +502,14 @@ def _default_ollama_caller(model_name: str) -> ModelCallable:
                         transport=_ollama_transport if provider == "ollama" else None)
 
 
+def agent_effort(definition, override: str) -> str:
+    """Resolve the same per-role setting for /agents and model calls."""
+    effort = definition.effort if override == "auto" else override
+    if effort == "auto":
+        return {"explore": "low", "reviewer": "high", "plan": "medium"}.get(definition.name, "inherit")
+    return effort
+
+
 def _effort_config(cfg: ModeConfig, effort: str) -> ModeConfig:
     # Keep permissions, planning and verification entirely independent of inference.
     if effort == "auto":
@@ -826,6 +834,7 @@ class CliAgentRunner:
         max_turns: int = 6,
         parent_state: ToolSessionState | None = None,
         initial_files: tuple[str, ...] = (),
+        standalone: bool = False,
     ) -> dict[str, Any]:
         """Isolated sub-agent (Claude Code Task tool): own context, own tool subset, summary returned to the parent.
 
@@ -835,24 +844,23 @@ class CliAgentRunner:
         the parent's edit ledger and invalidate the parent's verification (and its read receipts via the stale guard)."""
         from .cli_commands import READ_ONLY_TOOLS, discover_agents
         agents = discover_agents(self.repo)
-        if role not in self.cfg.sub_agent_roles and not (self.cfg.sub_agent_roles and role in agents):
+        if role not in agents or (not standalone and not self.cfg.sub_agent_roles):
             return {
                 "ok": False,
                 "error": f"Sub-agent role '{role}' is not enabled in mode '{self.cfg.name}'."
                          + (f" Available: {sorted(agents)}" if self.cfg.sub_agent_roles else ""),
             }
-        adef = agents.get(role) or agents["explore"]
+        adef = agents[role]
         started = time.monotonic()
         first_call = len(self.telemetry.calls)
-        effort = adef.effort if self.sub_agent_effort == "auto" else self.sub_agent_effort
-        if effort == "auto":
-            effort = {"explore": "low", "reviewer": "high", "plan": "medium"}.get(role, "inherit")
+        effort = agent_effort(adef, self.sub_agent_effort)
         child_cfg = self.cfg if effort == "inherit" else _effort_config(self.cfg, effort)
         allowed_sub_tools = set(adef.tools) | {"finish"}
         allowed_sub_tools -= {"sub_agent", "spawn_task", "ask_user", "web_search", "web_fetch", "mcp_bridge"}
         sub_state = self._new_tool_state(sub_agent_runs=[])
         # a sub-agent never has more privilege than its parent: a parent in plan mode only gets read-only helpers
-        sub_state.plan_mode = adef.read_only or bool(parent_state is not None and parent_state.plan_mode)
+        sub_state.plan_mode = (standalone or role in {"explore", "reviewer", "plan"} or adef.read_only
+                               or bool(parent_state is not None and parent_state.plan_mode))
         if sub_state.plan_mode:
             allowed_sub_tools &= READ_ONLY_TOOLS | {"finish"}
         sub_state.allow_web = False
@@ -883,7 +891,7 @@ class CliAgentRunner:
                 return {"ok": False, "error": f"Sub-agent '{role}' cannot invoke '{name}'."}
             return dispatch_cli_tool(sub_state, name, args)
 
-        # Only pre-load files already attached by the parent, applying the child's own read policy.
+        # Read small named files through the same policy and tool hooks as model-initiated reads.
         if initial_files and "read_file" in allowed_sub_tools and adef.source == "builtin":
             snapshots = []
             for path in dict.fromkeys(initial_files[:3]):
@@ -1214,6 +1222,7 @@ class CliAgentRunner:
         *,
         attachments: list[ExtractedAttachment] = (),
         session_id: str | None = None,
+        agent_role: str | None = None,
     ) -> CliRunResult:
         task_text = (task or "").strip()
         if not task_text and not attachments:
@@ -1239,9 +1248,11 @@ class CliAgentRunner:
                                         session_id=eff_sid)
                 hook_context.extend(hr.additional_context)
 
+        if agent_role and (self.check or attachments):
+            raise ValueError("Agent riêng chỉ đọc tệp trong repo, không chạy --check hay nhận --attach.")
         folded_task = normalize_for_safety(task_text)
         has_repo_or_office_action = bool(
-            self.check
+            agent_role or self.check
             or re.search(
                 r"\b(?:sua|fix|edit|refactor|implement|viet|tao|chay|test|pytest|unittest|doc codebase|doc tep|doc file|kiem tra|"
                 r"office_edit|office_search_read|multi_edit|notebook_edit|xlsx|docx|pptx|ipynb)\b",
@@ -1270,14 +1281,14 @@ class CliAgentRunner:
                     mode=self.cfg.name,
                     goal=task_text,
                     status="completed" if result.ok else "failed",
-                    turns_completed=1,
+                    turns_completed=result.sub_agent_runs[0]["turns"] if result.sub_agent_runs else 1,
                     loops_used=0,
                     compactions=0,
                     messages=[
                         {"role": "user", "content": task_text},
                         {"role": "assistant", "content": result.answer},
                     ],
-                    state={},
+                    state={"sub_agent_runs": result.sub_agent_runs} if result.sub_agent_runs else {},
                     trace=result.trace,
                     answer=result.answer,
                     limitations=result.limitations,
@@ -1300,6 +1311,29 @@ class CliAgentRunner:
                 routing_tier="safeguard",
                 session_id=eff_sid,
             )
+
+        if agent_role:
+            # An explicit read-only consultation needs no parent planning or synthesis call.
+            from .safeguard import inspect_output
+            runs = []
+            rec = self._run_sub_agent(
+                agent_role, task_text, sub_agent_runs=runs, standalone=True,
+                initial_files=tuple(self._named_repo_files(task_text)),
+            )
+            if not runs:
+                raise ValueError(rec["error"])
+            answer = rec["summary"] if rec["ok"] else rec["error"]
+            guard = inspect_output(answer)
+            if not guard.can_continue:
+                answer = guard.user_message
+                rec.update(ok=False, summary=answer)
+            decision.trace.update(model_effort=rec["effort"], agent_role=agent_role,
+                                  telemetry=self.telemetry.to_dict())
+            return _persist_direct_result(CliRunResult(
+                ok=rec["ok"], exit_code=0 if rec["ok"] else 2, mode=self.cfg.name, tier=3,
+                blocked=not guard.can_continue, answer=answer, trace=decision.trace,
+                files_read=rec["files_read"], tools_invoked=rec["tools_invoked"], sub_agent_runs=runs,
+                session_id=eff_sid, execution_source=self.execution_source))
 
         # Tier 0 Deterministic / Clarify -> direct reply
         if not self.check and decision.tier == 0:
@@ -1915,7 +1949,7 @@ class CliAgentRunner:
                         f"{state.files_edited[-12:]}. Tóm tắt của agent: {str(args.get('summary') or '')[:600]}\n"
                         "Tìm lỗi logic, edge-case, phần chưa làm; gọi finish với danh sách vấn đề (hoặc 'không có').\n\n"
                         f"Task:\n{goal}",
-                        sub_agent_runs=sub_agent_runs, max_turns=3)
+                        sub_agent_runs=sub_agent_runs, max_turns=3, initial_files=tuple(state.files_edited[-3:]))
                     state.tools_invoked.append("sub_agent")
                     if not rec.get("ok"):
                         return False, json.dumps({"ok": False, "error": rec["error"]}), False
