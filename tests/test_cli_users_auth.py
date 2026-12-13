@@ -137,6 +137,30 @@ def test_admin_ui_and_cli_auth_api(tmp_path: Path, monkeypatch):
     r = client.post("/api/cli-admin/maintenance", json={"enabled": False})
     assert r.status_code == 200 and r.json()["maintenance"] is False
 
+    # Token usage & daily quota dashboard endpoints (CLI + Web UI)
+    r = client.post("/api/cli-admin/users/dev1/quota", json={"token_limit_daily": 1000})
+    assert r.status_code == 200 and r.json()["token_limit_daily"] == 1000
+    r = client.post("/v1/cli-auth/login", json={"username": "dev1", "password": "DevPass!123", "cli_version": "0.1.9"})
+    tok_u = r.json()["token"]
+    u1 = client.post(
+        "/v1/cli-auth/usage",
+        headers={"Authorization": f"Bearer {tok_u}"},
+        json={"source": "cli", "model": "qwen4-35b", "prompt_tokens": 700, "completion_tokens": 400, "latency_ms": 1200, "task_preview": "fix bug"},
+    )
+    assert u1.status_code == 200 and u1.json()["recorded_tokens"] == 1100 and u1.json()["quota_exceeded"] is True
+    # Also log a Web UI usage event via admin session
+    u2 = client.post(
+        "/v1/cli-auth/usage",
+        json={"username": "dev1", "source": "ui", "model": "qwen4-35b", "prompt_tokens": 300, "completion_tokens": 200, "latency_ms": 800, "task_preview": "summarize"},
+    )
+    assert u2.status_code == 200 and u2.json()["source"] == "ui"
+    summ = client.get("/api/cli-admin/usage/summary?source=all").json()
+    assert summ["kpi"]["tokens_total"] == 1600
+    assert summ["kpi"]["cli_tokens"] == 1100 and summ["kpi"]["ui_tokens"] == 500
+    assert len(summ["by_model"]) == 1 and summ["by_model"][0]["model"] == "qwen4-35b"
+    csv_r = client.get("/api/cli-admin/usage/export.csv")
+    assert csv_r.status_code == 200 and "qwen4-35b" in csv_r.text
+
 
 def test_model_adapter_maintenance_mode_and_busy_fallback(monkeypatch):
     from orchestrator.cli_model import ModelAdapter, ModelMaintenanceError

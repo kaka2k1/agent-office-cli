@@ -200,6 +200,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--resume", nargs="?", const="__latest__", default=None, metavar="SESSION_ID", help="Khôi phục phiên CLI trước theo ID hoặc phiên gần nhất")
     parser.add_argument("--list-sessions", action="store_true", default=False, help="Liệt kê các phiên CLI đã lưu")
     parser.add_argument("--session-db", type=Path, default=None, help="Đường dẫn SQLite session store")
+    parser.add_argument("--agent", metavar="ROLE", help="Chạy một agent riêng chỉ đọc (native)")
     parser.add_argument("--model", default=None, help="Tên model Ollama cho chế độ native")
     parser.add_argument("--attempts", type=int, choices=range(1, 6), default=3, help="Số lượt tối đa cho backend codex")
     parser.add_argument("--json", action="store_true", help="Xuất kết quả và trace dạng JSON")
@@ -307,6 +308,7 @@ _TASK_VALUE_OPTIONS = {
     "--session",
     "--session-db",
     "--model",
+    "--agent",
     "--attempts",
 }
 
@@ -668,6 +670,20 @@ def _interactive_feedback(args: argparse.Namespace, session_id: str, command: st
 
 
 _REPL_BUILTINS = {
+    "/help": "Danh sách lệnh và cách dùng",
+    "/models": "Liệt kê model Ollama và nạp gợi ý cho /model",
+    "/skills": "Các kỹ năng có thể dùng trong thư mục này",
+    "/mcp": "Tên máy chủ MCP đã cấu hình",
+    "/model [tên|auto]": "Xem hoặc chọn model cho phiên",
+    "/agent <vai-trò> <việc>": "Chạy riêng một agent chỉ đọc trong phiên mới",
+    "/review [phạm vi]": "Rà soát mã bằng reviewer chỉ đọc",
+    "/diff": "Xem thay đổi Git trong thư mục hiện tại",
+    "/sessions": "Liệt kê các phiên của thư mục này",
+    "/resume [id]": "Chọn phiên cũ, mặc định dùng phiên gần nhất",
+    "/context": "Số tin nhắn và dung lượng ngữ cảnh đã lưu",
+    "/cost, /usage": "Token, chi phí ước tính và thời gian model ghi nhận",
+    "/tasks": "Kết quả và thời gian của từng agent con",
+    "/model-effort <auto|low|medium|high|xhigh>": "Tên khác của /effort",
     "/auto [task]": "Chế độ tự động (acceptEdits + E4_LEAN), tự sửa & verify",
     "/plan [task]": "Chế độ lập kế hoạch trước (read-only plan mode trước khi sửa)",
     "/goal <task>": "Chế độ chạy kỹ tới khi đạt mục tiêu (mode=high, max_loops>=8)",
@@ -691,6 +707,11 @@ _REPL_BUILTINS = {
 }
 
 
+def _active_model(args):
+    return (getattr(args, "model", None) or os.getenv("AO_CLI_LOCKED_MODEL") or os.getenv("AO_CODE_AGENT_MODEL")
+            or os.getenv("AO_DIRECT_MODEL") or MODE_CONFIGS["xhigh"].default_model)
+
+
 def _apply_slash_workflow(
     args: argparse.Namespace,
     raw_line: str,
@@ -709,6 +730,83 @@ def _apply_slash_workflow(
     head, _, rest = raw_line.strip().partition(" ")
     cmd = head.lower()
     rest = rest.strip()
+
+    if cmd == "/models":
+        from orchestrator.ollama_client import open_model
+        import httpx
+        try:
+            with open_model(timeout=3) as model:
+                response = model.client.get("/api/tags")
+                response.raise_for_status()
+                args.model_choices = sorted({m["name"] for m in response.json()["models"]
+                                             if isinstance(m["name"], str) and m["name"].isprintable()})
+            print("\n".join(args.model_choices) or "Không có model Ollama.")
+        except (httpx.HTTPError, KeyError, ValueError, TypeError) as exc:
+            print(f"Không lấy được danh sách model ({type(exc).__name__}). Dùng /model <tên>.")
+        return True, None
+
+    if cmd == "/model":
+        if rest.startswith("-") or any(c.isspace() or not c.isprintable() for c in rest):
+            print("Cách dùng: /model <tên> hoặc /model auto")
+            return True, None
+        if rest:
+            args.model = None if rest == "auto" else rest
+        print(f"Model native: {_active_model(args)}")
+        return True, None
+
+    if cmd in ("/agent", "/review"):
+        from orchestrator.cli_commands import discover_agents
+        role, _, prompt = rest.partition(" ")
+        if cmd == "/review":
+            role = "reviewer"
+            if not rest:
+                from orchestrator.cli_repl import changed_paths
+                paths = changed_paths(args.repo)
+                if not paths:
+                    print("Không tìm thấy tệp thay đổi đã được Git theo dõi. Dùng /review <đường dẫn>.")
+                    return True, None
+                rest = "Xem nội dung hiện tại của các tệp thay đổi sau. Nêu rõ tệp chưa xem. " + ", ".join(paths)
+            prompt = "Rà soát mã nguồn, nêu lỗi cụ thể kèm tệp và dòng. " + rest
+        available = discover_agents(Path(args.repo))
+        if role not in available or not prompt.strip():
+            print("Cách dùng: /agent <vai-trò> <việc>. Vai trò:", ", ".join(sorted(available)))
+            return True, None
+        if getattr(args, "backend", "native") != "native" or args.check or args.attach:
+            print("Agent riêng chỉ hỗ trợ native, không nhận --check hay --attach. Hãy nêu đường dẫn trong yêu cầu.")
+            return True, None
+        args.agent = role
+        return True, prompt.strip()
+
+    if cmd == "/cost":
+        tot = _SESSION_USAGE["prompt_tokens"] + _SESSION_USAGE["completion_tokens"]
+        print(
+            f"[/cost] Phiên này: {_SESSION_USAGE['turns']} lượt | "
+            f"prompt={_SESSION_USAGE['prompt_tokens']:,} | completion={_SESSION_USAGE['completion_tokens']:,} | "
+            f"tổng={tot:,} tokens | latency={_SESSION_USAGE['latency_ms']/1000.0:.1f}s"
+        )
+        return (True, None)
+
+    if cmd == "/undo":
+        repo = str(Path(args.repo).resolve())
+        target = rest.strip()
+        if target:
+            p = subprocess.run(["git", "-C", repo, "checkout", "--", target], capture_output=True, text=True)
+            print(f"[/undo] Đã khôi phục `{target}`." if p.returncode == 0 else f"[/undo] Lỗi: {p.stderr.strip()}")
+            return (True, None)
+        st = subprocess.run(["git", "-C", repo, "diff", "--name-only"], capture_output=True, text=True)
+        files = [f for f in (st.stdout or "").splitlines() if f.strip()]
+        if not files:
+            print("[/undo] Không có thay đổi chưa commit nào để hoàn tác.")
+            return (True, None)
+        print("[/undo] Các file đã sửa:", ", ".join(files[:10]))
+        if sys.stdin.isatty():
+            ans = input("Hoàn tác toàn bộ thay đổi chưa commit ở trên? [y/N] ").strip().lower()
+            if ans not in ("y", "yes"):
+                print("[/undo] Đã hủy.")
+                return (True, None)
+        p = subprocess.run(["git", "-C", repo, "checkout", "--", "."], capture_output=True, text=True)
+        print("[/undo] Đã hoàn tác toàn bộ thay đổi chưa commit." if p.returncode == 0 else f"[/undo] Lỗi: {p.stderr.strip()}")
+        return (True, None)
 
     if cmd == "/auto":
         args.permission_mode = "acceptEdits"
@@ -781,7 +879,7 @@ def _apply_slash_workflow(
 
     if cmd == "/status":
         print(
-            f"version=v{CLI_VERSION} | mode={args.mode} | "
+            f"version=v{CLI_VERSION} | mode={args.mode} | model={_active_model(args)} | "
             f"effort={getattr(args, 'model_effort', 'auto')} | sub-agent={getattr(args, 'sub_agent_effort', 'auto')} | permission={args.permission_mode or 'default'} | "
             f"sandbox={args.sandbox or os.environ.get('AO_CLI_SANDBOX', 'bwrap')} | "
             f"E4_LEAN={os.environ.get('AO_CLI_E4_PROTOCOL', '0')}/{os.environ.get('AO_CLI_LEAN_TOOLS', '0')} | "
@@ -794,17 +892,67 @@ def _apply_slash_workflow(
         return (True, None)
 
     if cmd == "/update":
-        run_update_command(shlex.split(rest) if rest else [])
+        try:
+            run_update_command(shlex.split(rest) if rest else [])
+        except ValueError as exc:
+            print(f"Cú pháp /update: {exc}")
         return (True, None)
 
     return (False, None)
+
+
+_SESSION_USAGE = {"turns": 0, "prompt_tokens": 0, "completion_tokens": 0, "latency_ms": 0.0}
+
+
+def _report_cli_usage(result: object, task: str) -> None:
+    """Record turn token usage locally (for /cost) and report to Admin UI if logged in."""
+    trace = getattr(result, "trace", None) or {}
+    tel = trace.get("telemetry") or {}
+    pt = int(tel.get("prompt_tokens") or 0)
+    ct = int(tel.get("completion_tokens") or 0)
+    lat = float(tel.get("latency_ms_total") or 0.0)
+    model = str(trace.get("model_id") or os.environ.get("AO_CLI_LOCKED_MODEL") or "")
+    _SESSION_USAGE["turns"] += 1
+    _SESSION_USAGE["prompt_tokens"] += pt
+    _SESSION_USAGE["completion_tokens"] += ct
+    _SESSION_USAGE["latency_ms"] += lat
+    try:
+        home = Path(os.environ.get("AO_CLI_HOME") or (Path.home() / ".agent-office"))
+        sess_path = home / "cli_session.json"
+        if not sess_path.exists():
+            return
+        sess = json.loads(sess_path.read_text(encoding="utf-8"))
+        auth_url = str(os.environ.get("AO_CLI_AUTH_URL") or sess.get("authUrl") or "").strip().rstrip("/")
+        token = str(sess.get("token") or "").strip()
+        if not auth_url or not token:
+            return
+        import httpx
+
+        with httpx.Client(timeout=1.5) as client:
+            r = client.post(
+                f"{auth_url}/v1/cli-auth/usage",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "source": "cli",
+                    "model": model,
+                    "prompt_tokens": pt,
+                    "completion_tokens": ct,
+                    "latency_ms": lat,
+                    "ok": bool(getattr(result, "ok", True)),
+                    "task_preview": " ".join(str(task or "").split())[:120],
+                },
+            )
+            if r.status_code == 200 and r.json().get("quota_exceeded"):
+                print("[Hạn mức] Cảnh báo: Bạn đã vượt hạn mức token 24h do Admin đặt.", file=sys.stderr)
+    except Exception:
+        pass
 
 
 def _print_repl_banner(args: argparse.Namespace) -> None:
     from orchestrator.cli_updater import CLI_VERSION
     from orchestrator.ollama_client import ollama_url
 
-    model = args.model or os.environ.get("AO_CLI_LOCKED_MODEL") or "auto"
+    model = _active_model(args)
     sandbox = args.sandbox or os.environ.get("AO_CLI_SANDBOX", "bwrap")
     repo_name = Path(args.repo).resolve().name or str(Path(args.repo).resolve())
     if sys.stdout.isatty():
@@ -812,7 +960,7 @@ def _print_repl_banner(args: argparse.Namespace) -> None:
             f"\x1b[1;36mAgent Office CLI v{CLI_VERSION}\x1b[0m  "
             f"\x1b[2m│ model={model} │ endpoint={ollama_url()} │ repo={repo_name} │ mode={args.mode} │ sandbox={sandbox}\x1b[0m"
         )
-        print("\x1b[2mLệnh nhanh: /auto · /plan · /goal · /boost · /status · /doctor · /help · /quit\x1b[0m")
+        print("\x1b[2mGõ / để chọn lệnh · /model · /effort · /agent · /review · /resume · /help · /quit\x1b[0m")
     else:
         print(f"Agent Office CLI v{CLI_VERSION} (model={model}, repo={repo_name}, mode={args.mode}, sandbox={sandbox})")
         print("Agent Office interactive mode. /help để xem lệnh; /clear để bắt đầu hội thoại mới; /quit để thoát.")
@@ -820,22 +968,43 @@ def _print_repl_banner(args: argparse.Namespace) -> None:
 
 def _repl_info(args: argparse.Namespace, command: str) -> bool:
     """Built-in informational slash commands. Returns True when handled."""
-    from orchestrator.cli_commands import agents_index_text, discover_agents, discover_commands, load_memory
+    from orchestrator.cli_commands import discover_agents, load_memory
     from orchestrator.cli_settings import load_settings
     repo = Path(args.repo).resolve()
-    if command == "/help":
-        for k, v in _REPL_BUILTINS.items():
-            print(f"  {k:<44} {v}")
-        for name, cmd in sorted(discover_commands(repo).items()):
-            hint = f" {cmd.argument_hint}" if cmd.argument_hint else ""
-            print(f"  /{name}{hint:<{max(1, 43 - len(name))}} {cmd.description}  [{cmd.source}]")
+    if command in ("/help", "/"):
+        from orchestrator.cli_repl import catalog
+        for name, (hint, description) in catalog(repo, _REPL_BUILTINS).items():
+            print(f"  {name + ' ' + hint:<44} {description}")
+        return True
+    if command == "/diff":
+        from orchestrator.cli_repl import show_diff
+        try:
+            show_diff(repo)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f"Git: {exc}")
+        return True
+    if command == "/skills":
+        from orchestrator.cli_skills import discover_skills, skills_index_text
+        print(skills_index_text(discover_skills(repo)) or "(không có skill)")
+        return True
+    if command == "/mcp":
+        from orchestrator.cli_mcp import load_mcp_config
+        from orchestrator.cli_repl import clean
+        print("\n".join(clean(name) for name in sorted(load_mcp_config(repo))) or "(không có máy chủ MCP)")
         return True
     if command == "/memory":
         _text, loaded = load_memory(repo)
         print("\n".join(f"  {p}" for p in loaded) or "  (không có file memory)")
         return True
     if command == "/agents":
-        print(agents_index_text(discover_agents(repo)))
+        from orchestrator.cli_agent import agent_effort
+        from orchestrator.cli_repl import clean
+        for name, spec in sorted(discover_agents(repo).items()):
+            effort = agent_effort(spec, args.sub_agent_effort)
+            if effort == "inherit":
+                effort = args.mode if args.model_effort == "auto" else args.model_effort
+            print(f"  /agent {name:<18} {effort:<7} {clean(spec.description)}")
+        print("Gọi trực tiếp bằng /agent luôn ở chế độ chỉ đọc.")
         return True
     if command in ("/permissions", "/hooks"):
         st = load_settings(repo)
@@ -852,20 +1021,36 @@ def _repl_info(args: argparse.Namespace, command: str) -> bool:
 def _run_interactive(args: argparse.Namespace) -> int:
     """Claude Code-like REPL: follow-up lines continue the same session (resume) until /clear; slash commands."""
     from orchestrator.cli_commands import discover_commands, expand_command
+    from orchestrator.cli_repl import input_reader, load_current, session_info, sessions
     _print_repl_banner(args)
-    prompt_str = "\x1b[1;36myou>\x1b[0m " if sys.stdout.isatty() else "you> "
+    read_line = input_reader(args, _REPL_BUILTINS)
     last_session: str | None = None
     pending_compact = False
     task_index = 0
     while True:
         try:
-            line = input(prompt_str).strip()
+            line = read_line().strip()
         except EOFError:
             break
         except KeyboardInterrupt:
-            print("\nInteractive session ended.")
-            break
+            print("\nĐã hủy dòng. Gõ /quit để thoát.")
+            continue
         if not line:
+            continue
+        if line in ("/sessions", "/context", "/cost", "/usage", "/tasks"):
+            session_info(args, line, last_session)
+            continue
+        if line.partition(" ")[0] == "/resume":
+            sid = line.partition(" ")[2].strip()
+            if not sid:
+                recent = sessions(args)
+                sid = recent[0]["session_id"] if recent else None
+            rec = load_current(args, sid)
+            if rec:
+                last_session, pending_compact = sid, False
+                print(f"Đã chọn phiên {sid}. Gửi yêu cầu tiếp theo để tiếp tục.")
+            else:
+                print("Không tìm thấy phiên trong thư mục này. Gõ /sessions.")
             continue
         if line in {"/quit", "/exit"}:
             break
@@ -877,7 +1062,7 @@ def _run_interactive(args: argparse.Namespace) -> int:
             pending_compact = last_session is not None
             print("Sẽ tóm tắt hội thoại ở lượt tiếp theo." if pending_compact else "Chưa có hội thoại để tóm tắt.")
             continue
-        if line.startswith(("/like", "/dislike", "/correct")):
+        if line.partition(" ")[0] in ("/like", "/dislike", "/correct"):
             if last_session is None:
                 print("Hãy gửi một tác vụ trước khi đánh giá.", file=sys.stderr)
                 continue
@@ -906,7 +1091,10 @@ def _run_interactive(args: argparse.Namespace) -> int:
                 line = expand_command(custom, rest.strip())
 
         task_index += 1
-        follow_up = last_session is not None
+        role = args.agent
+        args.agent = None
+        previous_session = last_session
+        follow_up = last_session is not None and not role
         if not follow_up:
             last_session = f"cli-repl-{uuid.uuid4().hex[:12]}"
             nested = ["--repo", str(args.repo), "--mode", args.mode, "--session", last_session]
@@ -915,6 +1103,9 @@ def _run_interactive(args: argparse.Namespace) -> int:
             if pending_compact:
                 nested.append("--compact")
                 pending_compact = False
+        if role:
+            nested.extend(["--agent", role])
+            pending_compact = False
         nested.extend(["--model-effort", args.model_effort, "--sub-agent-effort", args.sub_agent_effort])
         for name, value in (("--check", args.check), ("--session-db", args.session_db), ("--model", args.model),
                             ("--context-budget", args.context_budget), ("--max-loops", args.max_loops),
@@ -933,7 +1124,9 @@ def _run_interactive(args: argparse.Namespace) -> int:
             nested.append("--trace")
         if args.backend != "native" and not follow_up:
             nested.extend(["--backend", args.backend])
-        code = main([*nested, line])
+        code = main([*nested, "--", line])
+        if code and not follow_up and not load_current(args, last_session):
+            last_session = previous_session
         if code and code not in (1, 75):
             print(f"Task exited with code {code}.", file=sys.stderr)
 
@@ -1211,13 +1404,18 @@ def main(argv: list[str] | None = None) -> int:
     check = (args.check or "").strip()
 
     # Support one-shot agy-style slash commands (e.g., `agent_office_cli "/plan Refactor auth"`)
-    if task.startswith("/"):
+    if task.startswith("/") and not args.agent:
+        if task in ("/help", "/agents", "/memory", "/hooks", "/permissions", "/diff", "/skills", "/mcp", "/"):
+            _repl_info(args, task)
+            return 0
         handled_wf, wf_task = _apply_slash_workflow(args, task, last_session=args.session)
         if handled_wf:
             if wf_task is None:
                 return 0
             task = wf_task
 
+    if args.agent and (args.backend != "native" or args.resume or args.check or args.attach):
+        parser.error("--agent chỉ dùng với native trong phiên mới, không kèm --check hoặc --attach")
     if args.interactive or (
         not task
         and not args.list_sessions
@@ -1226,8 +1424,8 @@ def main(argv: list[str] | None = None) -> int:
         and getattr(args, "output_format", None) is None
         and sys.stdin.isatty()
     ):
-        if args.resume is not None or args.session:
-            parser.error("--interactive creates a separate session for each task; do not combine it with --resume or --session.")
+        if args.resume is not None or args.session or args.agent:
+            parser.error("Trong --interactive, dùng /resume hoặc /agent sau khi mở phiên.")
         return _run_interactive(args)
 
     if args.list_sessions:
@@ -1341,7 +1539,7 @@ def main(argv: list[str] | None = None) -> int:
                 session_id=args.session,
                 persist_session=persist,
             )
-            result = runner.run(task, attachments=attachments)
+            result = runner.run(task, agent_role=args.agent) if args.agent else runner.run(task, attachments=attachments)
     except Exception as exc:  # noqa: BLE001
         if spinner is not None:
             spinner.stop()
@@ -1361,6 +1559,7 @@ def main(argv: list[str] | None = None) -> int:
         if spinner is not None:
             spinner.stop()
 
+    _report_cli_usage(result, task)
     if getattr(args, "output_format", None) == "stream-json":
         print(json.dumps({"type": "result", "subtype": "success" if result.ok else "error", **result.to_dict()},
                          ensure_ascii=False), flush=True)

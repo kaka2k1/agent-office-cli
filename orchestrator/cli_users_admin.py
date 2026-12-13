@@ -104,8 +104,26 @@ class CliUserStore:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS cli_usage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    username TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'cli',
+                    model TEXT NOT NULL DEFAULT '',
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    latency_ms REAL NOT NULL DEFAULT 0,
+                    ok INTEGER NOT NULL DEFAULT 1,
+                    task_preview TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_cli_usage_user_ts ON cli_usage(username, ts);
+                CREATE INDEX IF NOT EXISTS idx_cli_usage_ts ON cli_usage(ts);
                 """
             )
+            cols = {r[1] for r in con.execute("PRAGMA table_info(cli_users)").fetchall()}
+            if "token_limit_daily" not in cols:
+                con.execute("ALTER TABLE cli_users ADD COLUMN token_limit_daily INTEGER NOT NULL DEFAULT 0")
         try:
             os.chmod(self.db_path, 0o600)
         except OSError:
@@ -138,16 +156,143 @@ class CliUserStore:
         return {"username": uname, "display_name": display_name.strip() or uname, "active": True, "role": role}
 
     def list_users(self) -> list[dict[str, Any]]:
+        day_start = time.time() - 86400.0
         with self._conn() as con:
             rows = con.execute(
                 """
                 SELECT u.username, u.display_name, u.active, u.role, u.created_at, u.updated_at, u.last_login_at,
-                       (SELECT COUNT(*) FROM cli_tokens t WHERE t.username = u.username AND t.revoked = 0) AS active_tokens
+                       u.token_limit_daily,
+                       (SELECT COUNT(*) FROM cli_tokens t WHERE t.username = u.username AND t.revoked = 0) AS active_tokens,
+                       COALESCE((SELECT SUM(total_tokens) FROM cli_usage g WHERE g.username = u.username AND g.ts >= ?), 0) AS tokens_24h,
+                       COALESCE((SELECT SUM(total_tokens) FROM cli_usage g WHERE g.username = u.username), 0) AS tokens_total,
+                       COALESCE((SELECT COUNT(*) FROM cli_usage g WHERE g.username = u.username AND g.ts >= ?), 0) AS reqs_24h
                 FROM cli_users u
                 ORDER BY u.created_at DESC
-                """
+                """,
+                (day_start, day_start),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def set_daily_limit(self, username: str, limit_daily: int) -> bool:
+        uname = username.strip().lower()
+        val = max(0, int(limit_daily))
+        with self._conn() as con:
+            cur = con.execute(
+                "UPDATE cli_users SET token_limit_daily=?, updated_at=? WHERE username=?",
+                (val, time.time(), uname),
+            )
+            return cur.rowcount > 0
+
+    def record_usage(
+        self,
+        username: str,
+        *,
+        source: str = "cli",
+        model: str = "",
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        latency_ms: float = 0.0,
+        ok: bool = True,
+        task_preview: str = "",
+    ) -> dict[str, Any]:
+        uname = (username or "anonymous").strip().lower()[:80]
+        src = "ui" if str(source or "").strip().lower() in {"ui", "web", "web_ui"} else "cli"
+        pt = max(0, int(prompt_tokens or 0))
+        ct = max(0, int(completion_tokens or 0))
+        tot = pt + ct
+        now = time.time()
+        with self._conn() as con:
+            con.execute(
+                "INSERT INTO cli_usage(ts, username, source, model, prompt_tokens, completion_tokens, total_tokens, latency_ms, ok, task_preview) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (now, uname, src, str(model or "")[:80], pt, ct, tot, float(latency_ms or 0.0), 1 if ok else 0, str(task_preview or "")[:160]),
+            )
+            row = con.execute("SELECT token_limit_daily FROM cli_users WHERE username=?", (uname,)).fetchone()
+            limit_daily = int(row["token_limit_daily"]) if row else 0
+            used_24h = int(
+                con.execute(
+                    "SELECT COALESCE(SUM(total_tokens), 0) FROM cli_usage WHERE username=? AND ts>=?",
+                    (uname, now - 86400.0),
+                ).fetchone()[0]
+            )
+        return {
+            "ok": True,
+            "username": uname,
+            "source": src,
+            "recorded_tokens": tot,
+            "used_24h": used_24h,
+            "token_limit_daily": limit_daily,
+            "quota_exceeded": bool(limit_daily > 0 and used_24h > limit_daily),
+        }
+
+    def usage_summary(self, source_filter: str = "all", limit_recent: int = 80) -> dict[str, Any]:
+        now = time.time()
+        day_start = now - 86400.0
+        sf = (source_filter or "all").strip().lower()
+        where_src = " AND source = ?" if sf in ("cli", "ui") else ""
+        src_param = (sf,) if sf in ("cli", "ui") else ()
+        with self._conn() as con:
+            kpi = con.execute(
+                f"""
+                SELECT
+                  COALESCE(SUM(CASE WHEN ts >= ? THEN total_tokens ELSE 0 END), 0) AS tokens_24h,
+                  COALESCE(SUM(total_tokens), 0) AS tokens_total,
+                  COALESCE(SUM(CASE WHEN ts >= ? THEN 1 ELSE 0 END), 0) AS reqs_24h,
+                  COUNT(*) AS reqs_total,
+                  COALESCE(SUM(CASE WHEN source = 'cli' THEN total_tokens ELSE 0 END), 0) AS cli_tokens,
+                  COALESCE(SUM(CASE WHEN source = 'ui' THEN total_tokens ELSE 0 END), 0) AS ui_tokens
+                FROM cli_usage WHERE 1=1 {where_src}
+                """,
+                (day_start, day_start, *src_param),
+            ).fetchone()
+            by_model = [
+                dict(r)
+                for r in con.execute(
+                    f"""
+                    SELECT model, COUNT(*) AS requests,
+                           COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                           COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                           COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                           ROUND(AVG(latency_ms), 1) AS avg_latency_ms
+                    FROM cli_usage WHERE 1=1 {where_src}
+                    GROUP BY model ORDER BY total_tokens DESC LIMIT 20
+                    """,
+                    src_param,
+                ).fetchall()
+            ]
+            recent = [
+                dict(r)
+                for r in con.execute(
+                    f"""
+                    SELECT id, ts, username, source, model, prompt_tokens, completion_tokens, total_tokens,
+                           latency_ms, ok, task_preview
+                    FROM cli_usage WHERE 1=1 {where_src}
+                    ORDER BY id DESC LIMIT ?
+                    """,
+                    (*src_param, max(1, min(limit_recent, 200))),
+                ).fetchall()
+            ]
+            active_users = int(con.execute("SELECT COUNT(*) FROM cli_users WHERE active=1").fetchone()[0])
+        return {
+            "ok": True,
+            "kpi": {**dict(kpi), "active_users": active_users},
+            "by_model": by_model,
+            "recent": recent,
+        }
+
+    def export_usage_csv(self) -> str:
+        import csv
+        import io
+
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["id", "ts", "username", "source", "model", "prompt_tokens", "completion_tokens", "total_tokens", "latency_ms", "ok", "task_preview"])
+        with self._conn() as con:
+            for r in con.execute(
+                "SELECT id, ts, username, source, model, prompt_tokens, completion_tokens, total_tokens, latency_ms, ok, task_preview FROM cli_usage ORDER BY id DESC LIMIT 5000"
+            ).fetchall():
+                w.writerow(list(r))
+        return buf.getvalue()
 
     def set_active(self, username: str, active: bool) -> bool:
         uname = username.strip().lower()
@@ -256,6 +401,21 @@ class MaintenanceReq(BaseModel):
     message: str = ""
 
 
+class QuotaReq(BaseModel):
+    token_limit_daily: int = Field(..., ge=0, le=100_000_000)
+
+
+class UsageReq(BaseModel):
+    username: str = ""
+    source: str = "cli"
+    model: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    latency_ms: float = 0.0
+    ok: bool = True
+    task_preview: str = ""
+
+
 class LoginReq(BaseModel):
     username: str = Field(..., min_length=1, max_length=80)
     password: str = Field(..., min_length=1, max_length=256)
@@ -323,6 +483,15 @@ _ADMIN_HTML = r"""<!doctype html>
   code { background:#0f172a; padding:2px 6px; border-radius:5px; font-size:12.5px; }
   .hidden { display:none; }
   #msg { margin-top:10px; font-size:13px; color:#5eead4; }
+  .kpi-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; margin-bottom:18px; }
+  .kpi { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
+  .kpi .lbl { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.4px; }
+  .kpi .val { font-size:24px; font-weight:700; margin-top:4px; color:#5eead4; }
+  .kpi .sub2 { color:var(--muted); font-size:12px; margin-top:2px; }
+  .bar { width:110px; height:8px; background:#0f172a; border-radius:99px; overflow:hidden; display:inline-block; vertical-align:middle; margin-right:6px; }
+  .bar > i { display:block; height:100%; background:var(--teal); }
+  .bar > i.over { background:var(--red); }
+  select { background:#0f172a; color:var(--txt); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font-size:13px; }
 </style>
 </head>
 <body>
@@ -346,6 +515,13 @@ _ADMIN_HTML = r"""<!doctype html>
   </div>
 
   <div id="appBox" class="hidden">
+    <div class="kpi-grid">
+      <div class="kpi"><div class="lbl">Token 24h gần nhất</div><div id="kTok24" class="val">0</div><div id="kReq24" class="sub2">0 lượt gọi</div></div>
+      <div class="kpi"><div class="lbl">Tổng Token tích lũy</div><div id="kTokAll" class="val">0</div><div id="kReqAll" class="sub2">0 lượt gọi</div></div>
+      <div class="kpi"><div class="lbl">CLI vs Web UI</div><div id="kSplit" class="val">0 / 0</div><div class="sub2">Agent Office CLI / UI</div></div>
+      <div class="kpi"><div class="lbl">Tài khoản hoạt động</div><div id="kUsers" class="val">0</div><div class="sub2">Có thể đặt hạn mức/ngày</div></div>
+    </div>
+
     <div class="card">
       <div class="row" style="justify-content:space-between">
         <div>
@@ -383,8 +559,31 @@ _ADMIN_HTML = r"""<!doctype html>
         <button class="sec" onclick="loadAll()">Làm mới</button>
       </div>
       <table>
-        <thead><tr><th>Username</th><th>Tên</th><th>Trạng thái</th><th>Token hoạt động</th><th>Đăng nhập cuối</th><th>Thao tác</th></tr></thead>
+        <thead><tr><th>Username</th><th>Tên</th><th>Trạng thái</th><th>Token 24h / Hạn mức</th><th>Tổng Token</th><th>Token Key</th><th>Thao tác</th></tr></thead>
         <tbody id="usersTb"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <h3 style="margin:0">Thống kê Token theo Model &amp; Lịch sử Sử dụng (CLI + Web UI)</h3>
+        <div class="row">
+          <select id="srcFilter" onchange="loadAll()">
+            <option value="all">Tất cả nguồn (CLI + UI)</option>
+            <option value="cli">Chỉ Agent Office CLI</option>
+            <option value="ui">Chỉ Agent Office Web UI</option>
+          </select>
+          <a href="/api/cli-admin/usage/export.csv"><button class="sec" type="button">Xuất CSV</button></a>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>Model</th><th>Lượt gọi</th><th>Prompt Tokens</th><th>Completion Tokens</th><th>Tổng Tokens</th><th>Latency TB (ms)</th></tr></thead>
+        <tbody id="modelTb"></tbody>
+      </table>
+      <h4 style="margin:16px 0 6px;color:var(--muted)">Lịch sử gọi gần nhất</h4>
+      <table>
+        <thead><tr><th>Thời gian</th><th>Username</th><th>Nguồn</th><th>Model</th><th>Tokens (In / Out / Tổng)</th><th>Latency</th><th>Tác vụ</th></tr></thead>
+        <tbody id="usageTb"></tbody>
       </table>
     </div>
 
@@ -479,28 +678,78 @@ async function setMaint(enabled) {
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+async function setQuota(u, cur) {
+  const raw = prompt(`Hạn mức token/24h cho ${u} (nhập 0 = không giới hạn):`, String(cur || 0));
+  if (raw === null) return;
+  const lim = Math.max(0, parseInt(raw, 10) || 0);
+  await api(`/api/cli-admin/users/${encodeURIComponent(u)}/quota`, { method: 'POST', body: JSON.stringify({ token_limit_daily: lim }) });
+  await loadAll();
+}
+function fmtNum(n) { return Number(n || 0).toLocaleString('vi-VN'); }
 async function loadAll() {
   try {
-    const [uRes, aRes, mRes] = await Promise.all([api('/api/cli-admin/users'), api('/api/cli-admin/audit'), api('/v1/cli-auth/status')]);
+    const sf = (document.getElementById('srcFilter') && document.getElementById('srcFilter').value) || 'all';
+    const [uRes, aRes, mRes, sRes] = await Promise.all([
+      api('/api/cli-admin/users'),
+      api('/api/cli-admin/audit'),
+      api('/v1/cli-auth/status'),
+      api(`/api/cli-admin/usage/summary?source=${encodeURIComponent(sf)}`),
+    ]);
     showApp(true);
+    const kpi = sRes.kpi || {};
+    document.getElementById('kTok24').textContent = fmtNum(kpi.tokens_24h);
+    document.getElementById('kReq24').textContent = `${fmtNum(kpi.reqs_24h)} lượt gọi`;
+    document.getElementById('kTokAll').textContent = fmtNum(kpi.tokens_total);
+    document.getElementById('kReqAll').textContent = `${fmtNum(kpi.reqs_total)} lượt gọi`;
+    document.getElementById('kSplit').textContent = `${fmtNum(kpi.cli_tokens)} / ${fmtNum(kpi.ui_tokens)}`;
+    document.getElementById('kUsers').textContent = fmtNum(kpi.active_users);
     const mb = document.getElementById('maintBadge');
     mb.className = 'pill ' + (mRes.maintenance ? 'off' : 'ok');
     mb.textContent = mRes.maintenance ? 'ĐANG BẢO TRÌ' : 'Hoạt động';
     if (!document.getElementById('maintMsg').value) document.getElementById('maintMsg').value = mRes.message || '';
-    document.getElementById('usersTb').innerHTML = (uRes.users || []).map(u => `
+    document.getElementById('usersTb').innerHTML = (uRes.users || []).map(u => {
+      const lim = Number(u.token_limit_daily || 0);
+      const used = Number(u.tokens_24h || 0);
+      const pct = lim > 0 ? Math.min(100, Math.round((used / lim) * 100)) : 0;
+      const quotaCell = lim > 0
+        ? `<span class="bar"><i class="${used > lim ? 'over' : ''}" style="width:${pct}%"></i></span>${fmtNum(used)} / ${fmtNum(lim)}`
+        : `${fmtNum(used)} / ∞`;
+      return `
       <tr>
         <td><b>${esc(u.username)}</b></td>
         <td>${esc(u.display_name || '')}</td>
         <td><span class="pill ${u.active ? 'ok' : 'off'}">${u.active ? 'Hoạt động' : 'Đã khóa'}</span></td>
+        <td>${quotaCell}</td>
+        <td>${fmtNum(u.tokens_total)}</td>
         <td>${u.active_tokens}</td>
-        <td>${fmtTs(u.last_login_at)}</td>
         <td class="row">
+          <button class="sec" onclick="setQuota('${esc(u.username)}', ${lim})">Hạn mức</button>
           <button class="${u.active ? 'warn' : ''}" onclick="toggleActive('${esc(u.username)}', ${!u.active})">${u.active ? 'Khóa' : 'Mở'}</button>
           <button class="sec" onclick="resetPass('${esc(u.username)}')">Đổi pass</button>
-          <button class="sec" onclick="revokeUser('${esc(u.username)}')">Thu hồi token</button>
+          <button class="sec" onclick="revokeUser('${esc(u.username)}')">Thu hồi</button>
           <button class="danger" onclick="delUser('${esc(u.username)}')">Xóa</button>
         </td>
-      </tr>`).join('') || '<tr><td colspan="6" style="color:var(--muted)">Chưa có tài khoản nào.</td></tr>';
+      </tr>`;
+    }).join('') || '<tr><td colspan="7" style="color:var(--muted)">Chưa có tài khoản nào.</td></tr>';
+    document.getElementById('modelTb').innerHTML = (sRes.by_model || []).map(m => `
+      <tr>
+        <td><code>${esc(m.model || '(unknown)')}</code></td>
+        <td>${fmtNum(m.requests)}</td>
+        <td>${fmtNum(m.prompt_tokens)}</td>
+        <td>${fmtNum(m.completion_tokens)}</td>
+        <td><b>${fmtNum(m.total_tokens)}</b></td>
+        <td>${m.avg_latency_ms || 0} ms</td>
+      </tr>`).join('') || '<tr><td colspan="6" style="color:var(--muted)">Chưa có dữ liệu sử dụng token.</td></tr>';
+    document.getElementById('usageTb').innerHTML = (sRes.recent || []).map(r => `
+      <tr>
+        <td>${fmtTs(r.ts)}</td>
+        <td><b>${esc(r.username)}</b></td>
+        <td><span class="pill ${r.source === 'cli' ? 'ok' : 'off'}">${esc(r.source.toUpperCase())}</span></td>
+        <td><code>${esc(r.model || '')}</code></td>
+        <td>${fmtNum(r.prompt_tokens)} / ${fmtNum(r.completion_tokens)} / <b>${fmtNum(r.total_tokens)}</b></td>
+        <td>${Math.round(r.latency_ms || 0)} ms</td>
+        <td>${esc(r.task_preview || '')}</td>
+      </tr>`).join('') || '<tr><td colspan="7" style="color:var(--muted)">Chưa có lượt gọi nào.</td></tr>';
     document.getElementById('auditTb').innerHTML = (aRes.audit || []).map(a => `
       <tr>
         <td>${fmtTs(a.ts)}</td>
@@ -623,6 +872,58 @@ def build_cli_users_router(store: CliUserStore) -> APIRouter:
         st = store.set_maintenance(body.enabled, body.message)
         store.log_audit(admin, "admin_maintenance", True, detail=f"enabled={body.enabled}")
         return {"ok": True, **st}
+
+    @router.post("/v1/cli-auth/usage")
+    def cli_record_usage(body: UsageReq, request: Request):
+        auth = request.headers.get("authorization", "")
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        info = store.verify_token(token) if token else None
+        uname = info["username"] if info else body.username.strip().lower()
+        if not info:
+            # Allow internal UI reporting with admin cookie or shared secret
+            internal_key = os.environ.get("AO_USAGE_INTERNAL_KEY", "").strip()
+            hdr_key = request.headers.get("x-ao-internal-key", "").strip()
+            if not (internal_key and hdr_key and hmac.compare_digest(hdr_key, internal_key)):
+                try:
+                    _require_admin(request)
+                except HTTPException:
+                    raise HTTPException(401, "Yêu cầu Bearer token hợp lệ để ghi nhận sử dụng.")
+        if not uname:
+            raise HTTPException(400, "Thiếu username.")
+        res = store.record_usage(
+            uname,
+            source=body.source,
+            model=body.model,
+            prompt_tokens=body.prompt_tokens,
+            completion_tokens=body.completion_tokens,
+            latency_ms=body.latency_ms,
+            ok=body.ok,
+            task_preview=body.task_preview,
+        )
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/cli-admin/users/{username}/quota")
+    def admin_set_quota(username: str, body: QuotaReq, request: Request):
+        admin = _require_admin(request)
+        if not store.set_daily_limit(username, body.token_limit_daily):
+            raise HTTPException(404, "Không tìm thấy tài khoản.")
+        store.log_audit(username, "admin_quota", True, detail=f"limit={body.token_limit_daily} by={admin}")
+        return {"ok": True, "username": username, "token_limit_daily": body.token_limit_daily}
+
+    @router.get("/api/cli-admin/usage/summary")
+    def admin_usage_summary(request: Request, source: str = "all"):
+        _require_admin(request)
+        return store.usage_summary(source_filter=source)
+
+    @router.get("/api/cli-admin/usage/export.csv")
+    def admin_usage_export(request: Request):
+        _require_admin(request)
+        csv_text = store.export_usage_csv()
+        return Response(
+            content=csv_text,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="agent_office_token_usage.csv"'},
+        )
 
     @router.get("/api/cli-admin/audit")
     def admin_audit(request: Request):

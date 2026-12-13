@@ -1,6 +1,6 @@
 {
   "name": "@kaka2k1/agent-office-cli",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Security-first local LLM coding agent CLI (Windows & Linux) with deterministic E4_LEAN harness and SHA-256 verified auto-updates",
   "license": "MIT",
   "type": "commonjs",
@@ -12,7 +12,7 @@
     "bin/",
     "pyproject.toml",
     "agent_office_cli.py",
-    "orchestrator/",
+    "orchestrator/**/*.py",
     "CLI_SECURITY_INSTALL.md",
     "README.md"
   ],
