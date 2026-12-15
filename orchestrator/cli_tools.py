@@ -2821,6 +2821,9 @@ def _tool_bash(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
     if uni:
         tests_skipped, tests_xfailed = uni[1:]
     tests_errors = int(_err_m.group(1)) if _err_m else 0
+    # A successful shell command alone does not establish that tests passed.
+    if passed:
+        tests_ran = tests_ran and bool(tests_passed) and tests_errors == 0
     execution_complete = bool(passed and tests_ran and tests_errors == 0)
     # Receipt = the workspace state this passing result vouches for (hash taken after the run, so a check that writes
     # its own artifacts still gets a receipt); any later change makes it stale.
@@ -2860,7 +2863,7 @@ def _tool_bash(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
                           "code): KHÔNG cấp receipt. Chạy lại check khi workspace ổn định.")
     elif passed and not tests_ran:
         # exit 0 with zero tests is not evidence: say so instead of letting the model claim "tests pass".
-        out["warning"] = ("Lệnh kiểm tra thoát 0 nhưng KHÔNG có test nào chạy: chưa kiểm chứng được hành vi. "
+        out["warning"] = ("Lệnh kiểm tra thoát 0 nhưng KHÔNG có test nào được xác nhận đạt. "
                           "Hãy viết test cho thay đổi (hoặc kiểm chứng bằng cách khác) trước khi finish.")
     from .cli_spec import r8_enabled
     is_configured = cmd == (state.default_check or "").strip()
@@ -3276,7 +3279,8 @@ def _tool_finish(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any
         "ok": True,
         "finished": True,
         "summary": str(args["summary"]).strip(),
-        "verification": str(args["verification"]).strip(),
+        "verification": ("Chưa xác nhận được bài kiểm thử nào đạt."
+                         if status == "unverified_no_tests" else str(args["verification"]).strip()),
         "limitations": str(args.get("limitations") or "").strip(),
         "self_review": str(args.get("self_review") or "").strip(),
         "files_read": list(state.files_read),

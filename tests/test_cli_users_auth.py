@@ -336,6 +336,21 @@ def test_npx_launcher_pre_install_auth_gate_e2e(tmp_path: Path, monkeypatch):
         )
         assert p_cached.returncode == 0, p_cached.stderr
 
+        # Real Node -> Python entry with the local test account and no model calls.
+        clean = {k: v for k, v in env_cached.items() if not k.startswith("AO_CLI_") or
+                 k in {"AO_CLI_HOME", "AO_CLI_AUTH_URL"}}
+        for overrides, expected in [
+            ({}, "E3-default=1 | tester=advisory | E4_LEAN=0/0"),
+            ({"AO_CLI_E3_DEFAULT": "0"}, "E3-default=0 | tester=off | E4_LEAN=0/0"),
+            ({"AO_CLI_ADV_TESTER": "0", "AO_CLI_E4_PROTOCOL": "1", "AO_CLI_LEAN_TOOLS": "1"},
+             "E3-default=1 | tester=off | E4_LEAN=1/1"),
+        ]:
+            for entry in (["node", str(BIN_JS)], [sys.executable, str(REPO_ROOT / "agent_office_cli.py")]):
+                actual = subprocess.run([*entry, "--interactive", "--repo", str(tmp_path)],
+                                        input="/status\n/quit\n", text=True, capture_output=True,
+                                        timeout=30, env={**clean, **overrides})
+                assert actual.returncode == 0 and expected in actual.stdout, actual.stderr
+
         # 5. Disable user -> cached session is immediately rejected (exit 3)
         store.set_active("tester", False)
         p_revoked = subprocess.run(
@@ -455,3 +470,20 @@ def test_named_operator_usage_mapping_and_rolling_buckets(tmp_path, monkeypatch)
     assert report["kpi"]["tokens_total"] == 34
     assert sum(r["cli"] for r in store.usage_summary("ui", days=7)["trend"]) == 0
     assert len(store.usage_summary()["trend"]) == 30
+
+
+def test_account_feedback_filters_match_export(tmp_path):
+    import json
+    store = CliUserStore(tmp_path / "feedback-filter.db")
+    store.record_feedback("bob", rating="correct", note="old")
+    with store._conn() as con:
+        con.execute("UPDATE cli_feedback SET ts=0")
+    store.record_feedback("alice", rating="correct", note="other")
+    store.record_feedback("bob", rating="like")
+    store.record_feedback("bob", rating="correct", note="new")
+    filters = dict(username="Bob", days=7, rating="correct")
+    data = store.list_feedback(**filters)
+    assert data["stats"]["corrects"] == data["stats"]["total"] == 1
+    assert data["feedback"][0]["note"] == "new"
+    assert json.loads(store.export_feedback_jsonl(**filters)) == data["feedback"][0]
+    assert store.usage_summary()["accounts"] == ["alice", "bob"]

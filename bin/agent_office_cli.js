@@ -248,11 +248,7 @@ function buildSafeEnv() {
   if (!env.AO_OLLAMA_URL && cfg.ollamaUrl) env.AO_OLLAMA_URL = String(cfg.ollamaUrl);
   if (!env.AO_CLI_LOCKED_MODEL && cfg.model) env.AO_CLI_LOCKED_MODEL = String(cfg.model);
   if (!env.AO_CLI_AUTH_URL && cfg.authUrl) env.AO_CLI_AUTH_URL = String(cfg.authUrl);
-  env.AO_CLI_E4_PROTOCOL = env.AO_CLI_E4_PROTOCOL || "1";
-  env.AO_CLI_LEAN_TOOLS = env.AO_CLI_LEAN_TOOLS || "1";
-  env.AO_CLI_TX_EDIT = env.AO_CLI_TX_EDIT || "1";
-  env.AO_CLI_SUCCESS_REPEAT_GUARD = env.AO_CLI_SUCCESS_REPEAT_GUARD || "1";
-  env.AO_CLI_LENGTH_FINISH_HYGIENE = env.AO_CLI_LENGTH_FINISH_HYGIENE || "1";
+  // cli_entry owns harness defaults. Forward explicit overrides unchanged.
   if (!IS_WIN) {
     env.AO_CLI_SANDBOX = env.AO_CLI_SANDBOX || cfg.sandbox || "bwrap";
   } else {

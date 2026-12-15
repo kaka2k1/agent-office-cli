@@ -74,17 +74,57 @@ def public_signatures(files: dict[str, bytes], limit: int = 6000) -> str:
     return "\n\n".join(out)[:limit]
 
 
-def build_messages(task_text: str, signatures: str, n: int = MAX_TESTS) -> list[dict]:
+# code_blind7 failure analysis: 4 of 5 E3 false accepts broke a rule the task states in one sentence (an error condition,
+# a "never/still/even if" rule) that the tester's free choice of 5 tests did not cover. AO_CLI_ADV_CLAUSES=1 lists those
+# sentences and asks for one test per listed clause first (up to CLAUSE_MAX_TESTS). Flag-gated, default off.
+CLAUSE_MAX_TESTS = 10
+_RULE_RE = re.compile(
+    r"(ValueError|TypeError|KeyError|\braise|không bao giờ|never\b|always\b|luôn\b|giữ nguyên|kể cả|even if|even when|"
+    r"\bchỉ\b|\bonly\b|ngoài khoảng|mặc định|default|<=|>=|\bTRAP\b|"
+    r"\bcũng\b|\bvẫn\b|\bnhưng\b|\balso\b|\bstill\b|\bbut\b)", re.I)
+
+
+def _clauses_on() -> bool:
+    import os
+    return os.environ.get("AO_CLI_ADV_CLAUSES", "0").strip() == "1"
+
+
+def max_tests() -> int:
+    return CLAUSE_MAX_TESTS if _clauses_on() else MAX_TESTS
+
+
+def rule_clauses(task_text: str, limit: int = CLAUSE_MAX_TESTS) -> list[str]:
+    """Sentences/bullets of the task that state a rule (error condition, never/only/default, boundary), in task order;
+    error conditions first. Each is a verbatim substring, so it can be cited as a SPEC quote."""
+    parts = [p.strip(" -*\t") for p in re.split(r"(?<=[.;:])\s+|\n+", task_text or "")]
+    seen, hits = set(), []
+    for i, p in enumerate(parts):
+        if 15 <= len(p) <= 300 and _RULE_RE.search(p) and _norm(p) not in seen:
+            seen.add(_norm(p))
+            hits.append((0 if re.search(r"Error|raise", p) else 1, i, p))
+    return [p for _, _, p in sorted(hits)[:limit]]
+
+
+def build_messages(task_text: str, signatures: str, n: int | None = None) -> list[dict]:
+    n = max_tests() if n is None else n
+    user = (f"<specification>\n{task_text[:12000]}\n</specification>\n\n"
+            f"<public_signatures>\n{signatures}\n</public_signatures>")
+    if _clauses_on():
+        cl = rule_clauses(task_text)
+        if cl:
+            user += ("\n\n<rule_clauses>\n" + "\n".join(f"{i + 1}. {c}" for i, c in enumerate(cl))
+                     + "\n</rule_clauses>\nFirst write one test per listed rule clause, in order (quote that clause in "
+                     "its SPEC comment); use any remaining tests for worked examples.")
     return [
         {"role": "system", "content": _SYSTEM.format(n=n)},
-        {"role": "user", "content": f"<specification>\n{task_text[:12000]}\n</specification>\n\n"
-                                    f"<public_signatures>\n{signatures}\n</public_signatures>"},
+        {"role": "user", "content": user},
     ]
 
 
-def parse_tests(reply: str, task_text: str, n: int = MAX_TESTS) -> tuple[str | None, list[dict]]:
+def parse_tests(reply: str, task_text: str, n: int | None = None) -> tuple[str | None, list[dict]]:
     """Return (test file source or None, kept tests [{name, quote}]). Tests whose SPEC quote is missing or not a
     verbatim (whitespace/case-normalised) substring of the task are dropped."""
+    n = max_tests() if n is None else n
     m = re.search(r"```(?:python)?\s*\n(.*?)```", reply or "", re.S)
     src = m.group(1) if m else (reply or "")
     try:

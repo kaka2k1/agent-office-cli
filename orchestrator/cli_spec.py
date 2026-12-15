@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 MAX_EXAMPLES = 24
+E4_MAX_EXAMPLES = 96
 _ARROW_RE = re.compile(r"\s*(->|=>|==|→|=(?!=)|trả về|returns?)\s*")
 _HEADER_RE = re.compile(r"^\s*[-*]?\s*`?([A-Za-z_]\w*)\(([^()]*)\)`?\s*(?:->\s*[^:]+)?:\s*$")
 _EXC_RE = re.compile(r"(?:raises?|ném|raise)?\s*`?([A-Z]\w*(?:Error|Exception))\b")
@@ -110,7 +111,7 @@ def _leading_literal(rest: str) -> tuple[str, Any] | None:
                 if ok:
                     return rest[:end], val
         return None
-    m = re.match(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?|True|False|None", rest)
+    m = re.match(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?|True|False|None", rest)
     if not m:
         return None
     tok = m.group(0)
@@ -145,7 +146,14 @@ def _parse_call_args(args_src: str) -> tuple[list[str], dict[str, str]] | None:
     return pos, kw
 
 
-def _expected_after(text: str, pos: int) -> tuple[dict, int] | None:
+# Do not turn a prefix such as the 1 in 1/3 into an executable answer.
+_MORE_VALUE = re.compile(
+    r"(?:[+*/%&|^<>×÷−]|-(?!>)|\[|\.\w|\.\.|,\s*[+\-]?\d|"
+    r"(?:or|and|hoặc)\b(?!\s+[A-Za-z_]\w*\([^()]*\)\s*(?:->|=>|==|→))|if\b|[=!]=)"
+)
+
+
+def _expected_after(text: str, pos: int, ambiguous: list[int] | None = None) -> tuple[dict, int] | None:
     """Arrow + expected value starting at text[pos]; returns ({kind, expected|exc}, end)."""
     m = _ARROW_RE.match(text, pos)
     if not m:
@@ -158,11 +166,16 @@ def _expected_after(text: str, pos: int) -> tuple[dict, int] | None:
     if lit is None:
         return None
     src, _ = lit
+    tail = rest[len(src):].lstrip()
+    if _MORE_VALUE.match(tail):
+        if ambiguous is not None:
+            ambiguous.append(pos)
+        return None
     off = len(rest) - len(rest.lstrip())
     return {"kind": "value", "expected": src.strip()}, m.end() + off + len(src)
 
 
-def extract_examples(task: str, limit: int = MAX_EXAMPLES) -> list[dict]:
+def extract_examples(task: str, limit: int = MAX_EXAMPLES, *, ambiguous: list[int] | None = None) -> list[dict]:
     """Explicit input->output examples stated in the task text (grounded: each keeps its source line)."""
     out: list[dict] = []
     seen: set[tuple] = set()
@@ -184,7 +197,7 @@ def extract_examples(task: str, limit: int = MAX_EXAMPLES) -> list[dict]:
                     i = m.end()
                     continue
                 parsed = _parse_call_args(line[m.end():close - 1])
-                exp = _expected_after(line, close) if parsed is not None else None
+                exp = _expected_after(line, close, ambiguous) if parsed is not None else None
                 if exp is None:
                     i = m.end()
                     continue
@@ -197,6 +210,10 @@ def extract_examples(task: str, limit: int = MAX_EXAMPLES) -> list[dict]:
                 i = end
                 continue
             # 2) LITERAL <arrow> EXPECTED inside a `func(...):` section -> func(LITERAL)
+            if arrow and not section:
+                # Skip an unparsed arrow without discarding later calls on this line.
+                i = arrow.end()
+                continue
             if arrow and section:
                 left_end = arrow.start()
                 while left_end > 0 and line[left_end - 1] == " ":
@@ -204,7 +221,7 @@ def extract_examples(task: str, limit: int = MAX_EXAMPLES) -> list[dict]:
                 start = _match_open(line, left_end) if left_end and line[left_end - 1] in ")]}" else -1
                 is_call = start >= 0 and line[start] == "(" and bool(_IDENT_RE.search(line[:start]))
                 if start >= 0 and not is_call and _literal(line[start:left_end])[0]:
-                    exp = _expected_after(line, arrow.start())
+                    exp = _expected_after(line, arrow.start(), ambiguous)
                     if exp is not None:
                         spec, end = exp
                         key = (section, line[start:left_end], spec.get("expected") or spec.get("exc"))
@@ -247,19 +264,29 @@ def locate_functions(repo: Path, names: set[str], max_files: int = 400) -> dict[
 
 
 RUNNER = r'''
-import ast, importlib, inspect, json, sys
+import ast, importlib, inspect, json, math, sys
 sys.path.insert(0, ".")
 cases = json.loads(sys.stdin.read())
+def key(x):
+    # Python otherwise merges False with 0 and True with 1 in mappings and sets.
+    if isinstance(x, tuple):
+        return ("tuple", tuple(key(v) for v in x))
+    return ("bool" if isinstance(x, bool) else "value", x)
+
 def eq(a, b):
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
     if isinstance(a, float) or isinstance(b, float):
         try:
-            return abs(a - b) <= 1e-9 * max(1.0, abs(a), abs(b))
-        except TypeError:
+            return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
+        except (TypeError, ValueError, OverflowError):
             return False
     if type(a) in (list, tuple) and type(a) is type(b):
         return len(a) == len(b) and all(eq(x, y) for x, y in zip(a, b))
     if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(eq(a[k], b[k]) for k in a)
+        return {key(k) for k in a} == {key(k) for k in b} and all(eq(a[k], b[k]) for k in a)
+    if isinstance(a, (set, frozenset)) and isinstance(b, (set, frozenset)):
+        return {key(k) for k in a} == {key(k) for k in b}
     return a == b
 res = []
 for c in cases:
@@ -312,6 +339,11 @@ def run_examples(state: Any, examples: list[dict], timeout: int = 20) -> dict:
     except (subprocess.TimeoutExpired, ValueError, OSError) as exc:
         return {"ran": 0, "passed": 0, "failed": [], "pending": pending, "error": f"{type(exc).__name__}"}
     by_id = {e["id"]: e for e in cases}
+    # A missing or duplicate result cannot stand in for another example.
+    if (proc.returncode or not isinstance(results, list) or len(results) != len(cases)
+            or any(not isinstance(r, dict) or r.get("id") != c["id"] for r, c in zip(results, cases))):
+        return {"ran": 0, "passed": 0, "failed": [], "pending": [e["id"] for e in examples],
+                "error": "incomplete_example_results"}
     failed = []
     for r in results:
         if r.get("ok") is False:

@@ -242,7 +242,7 @@ class CliUserStore:
         }
 
     @staticmethod
-    def _usage_filter(source_filter, username, days, now):
+    def _usage_filter(source_filter, username, days, now, model: str | None = None, quality: str = "all"):
         sf = (source_filter or "all").strip().lower()
         if sf in ("web", "web_ui"):
             sf = "ui"
@@ -256,14 +256,27 @@ class CliUserStore:
         if days:
             where_src += " AND ts >= ?"
             src_param += (now - days * 86400,)
+        if model is not None:
+            where_src += " AND model = ?"
+            src_param += (model,)
+        if quality == "legacy":
+            where_src += " AND counts_complete IS NULL"
+        elif quality in ("complete", "incomplete"):
+            where_src += " AND counts_complete = ?"
+            src_param += (int(quality == "complete"),)
+        elif quality != "all":
+            raise HTTPException(422, "Bộ lọc số liệu token không hợp lệ.")
         return where_src, src_param
 
-    def usage_summary(self, source_filter: str = "all", limit_recent: int = 80, *, username: str = "", days: int = 0) -> dict[str, Any]:
+    def usage_summary(self, source_filter: str = "all", limit_recent: int = 80, *, username: str = "", days: int = 0, model: str | None = None, quality: str = "all") -> dict[str, Any]:
         now = time.time()
         day_start = now - 86400.0
-        where_src, src_param = self._usage_filter(source_filter, username, days, now)
+        where_src, src_param = self._usage_filter(source_filter, username, days, now, model, quality)
         with self._conn() as con:
-            accounts = [r[0] for r in con.execute("SELECT DISTINCT username FROM cli_usage ORDER BY username")]
+            accounts = [r[0] for r in con.execute("SELECT username FROM cli_usage UNION SELECT username FROM cli_feedback ORDER BY username")]
+            models = [r[0] for r in con.execute(
+                "SELECT model FROM cli_usage UNION SELECT model FROM cli_feedback ORDER BY model"
+            )]
             width = 3600 if days == 1 else 86400
             count = 24 if days == 1 else days or 30
             start = now - count * width
@@ -277,7 +290,8 @@ class CliUserStore:
                 GROUP BY bucket""", (start, width, start, now, *src_param)):
                 trend[min(count-1, r["bucket"])].update(cli=r["cli"], ui=r["ui"], requests=r["requests"])
             by_account = [dict(r) for r in con.execute(f"""
-                SELECT username, COUNT(*) AS requests, SUM(total_tokens) AS total,
+                SELECT username, COUNT(*) AS requests,
+                       COUNT(CASE WHEN counts_complete=1 THEN 1 END) AS complete, SUM(total_tokens) AS total,
                        SUM(CASE WHEN source='cli' THEN total_tokens ELSE 0 END) AS cli,
                        SUM(CASE WHEN source='ui' THEN total_tokens ELSE 0 END) AS ui,
                        SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END) AS errors,
@@ -304,6 +318,7 @@ class CliUserStore:
                 for r in con.execute(
                     f"""
                     SELECT model, COUNT(*) AS requests,
+                       COUNT(CASE WHEN counts_complete=1 THEN 1 END) AS complete,
                            COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
                            COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
                            COALESCE(SUM(total_tokens), 0) AS total_tokens,
@@ -331,16 +346,16 @@ class CliUserStore:
             "ok": True,
             "kpi": {**dict(kpi), "active_users": active_users},
             "trend": trend, "bucket_seconds": width,
-            "accounts": accounts, "by_account": by_account,
+            "models": models, "accounts": accounts, "by_account": by_account,
             "by_model": by_model,
             "recent": recent,
         }
 
-    def export_usage_csv(self, source_filter="all", username="", days=0) -> str:
+    def export_usage_csv(self, source_filter="all", username="", days=0, model: str | None = None, quality: str = "all") -> str:
         import csv
         import io
 
-        where, params = self._usage_filter(source_filter, username, days, time.time())
+        where, params = self._usage_filter(source_filter, username, days, time.time(), model, quality)
 
         def cell(value):
             if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
@@ -392,14 +407,24 @@ class CliUserStore:
             )
         return {"ok": True, "username": uname, "rating": rat}
 
-    def list_feedback(self, limit: int = 100) -> dict[str, Any]:
+    def _feedback_filter(self, username, days, rating, model: str | None = None):
+        where, params = self._usage_filter("all", username, days, time.time(), model)
+        if rating:
+            if rating not in ("like", "dislike", "correct"):
+                raise HTTPException(422, "Loại phản hồi không hợp lệ.")
+            where += " AND rating = ?"
+            params += (rating,)
+        return where, params
+
+    def list_feedback(self, limit: int = 100, *, username="", days=0, rating="", model: str | None = None) -> dict[str, Any]:
+        where, params = self._feedback_filter(username, days, rating, model)
         with self._conn() as con:
             rows = [
                 dict(r)
                 for r in con.execute(
                     "SELECT id, ts, username, rating, tag, note, model, session_id, task_preview, answer_preview "
-                    "FROM cli_feedback ORDER BY id DESC LIMIT ?",
-                    (max(1, min(limit, 300)),),
+                    "FROM cli_feedback WHERE 1=1 " + where + " ORDER BY id DESC LIMIT ?",
+                    (*params, max(1, min(limit, 300))),
                 ).fetchall()
             ]
             stats = dict(
@@ -410,17 +435,18 @@ class CliUserStore:
                       COALESCE(SUM(CASE WHEN rating='dislike' THEN 1 ELSE 0 END), 0) AS dislikes,
                       COALESCE(SUM(CASE WHEN rating='correct' THEN 1 ELSE 0 END), 0) AS corrects,
                       COUNT(*) AS total
-                    FROM cli_feedback
-                    """
+                    FROM cli_feedback WHERE 1=1
+                    """ + where, params
                 ).fetchone()
             )
         return {"ok": True, "stats": stats, "feedback": rows}
 
-    def export_feedback_jsonl(self) -> str:
+    def export_feedback_jsonl(self, *, username="", days=0, rating="", model: str | None = None) -> str:
+        where, params = self._feedback_filter(username, days, rating, model)
         with self._conn() as con:
             rows = con.execute(
                 "SELECT id, ts, username, rating, tag, note, model, session_id, task_preview, answer_preview "
-                "FROM cli_feedback ORDER BY id DESC LIMIT 5000"
+                "FROM cli_feedback WHERE 1=1 " + where + " ORDER BY id DESC LIMIT 5000", params
             ).fetchall()
         return "\n".join(json.dumps(dict(r), ensure_ascii=False) for r in rows) + ("\n" if rows else "")
 
@@ -723,9 +749,16 @@ _ADMIN_HTML = r"""<!doctype html>
         <h3 style="margin:0">Thống kê Token theo Model &amp; Lịch sử Sử dụng (CLI + Web UI)</h3>
         <div class="row">
           <select id="accountFilter" aria-label="Tài khoản" onchange="loadAll()"><option value="">Tất cả tài khoản</option></select>
+          <select id="modelFilter" style="max-width: min(270px, 72vw)" aria-label="Mô hình" onchange="loadAll()"><option value="">Tất cả mô hình</option></select>
           <select id="daysFilter" aria-label="Thời gian" onchange="loadAll()">
             <option value="0">Toàn bộ thời gian</option><option value="1">24 giờ</option>
             <option value="7">7 ngày</option><option value="30">30 ngày</option>
+          </select>
+          <select id="qualityFilter" aria-label="Độ đầy đủ của số liệu token" onchange="loadAll()">
+            <option value="all">Tất cả mức ghi nhận</option>
+            <option value="complete">Đủ số liệu token</option>
+            <option value="incomplete">Thiếu số liệu token</option>
+            <option value="legacy">Chưa rõ (dữ liệu cũ)</option>
           </select>
           <select id="srcFilter" onchange="loadAll()">
             <option value="all">Tất cả nguồn (CLI + UI)</option>
@@ -745,12 +778,12 @@ _ADMIN_HTML = r"""<!doctype html>
       <div id="trendDetail" aria-live="polite"></div>
       <h4>Sử dụng theo tài khoản</h4>
       <div class="table-wrap"><table>
-        <thead><tr><th>Tài khoản</th><th>Lượt gọi</th><th>Token CLI</th><th>Token UI</th><th>Tổng token</th><th>Lỗi</th><th>Trung bình (ms)</th></tr></thead>
+        <thead><tr><th>Tài khoản</th><th>Lượt gọi</th><th>Đủ số liệu</th><th>Token CLI</th><th>Token UI</th><th>Tổng token</th><th>Lỗi</th><th>Trung bình (ms)</th></tr></thead>
         <tbody id="accountTb"></tbody>
       </table></div>
       <h4>Sử dụng theo model</h4>
       <div class="table-wrap"><table>
-        <thead><tr><th>Model</th><th>Lượt gọi</th><th>Prompt Tokens</th><th>Completion Tokens</th><th>Tổng Tokens</th><th>Latency TB (ms)</th></tr></thead>
+        <thead><tr><th>Model</th><th>Lượt gọi</th><th>Đủ số liệu</th><th>Prompt Tokens</th><th>Completion Tokens</th><th>Tổng Tokens</th><th>Latency TB (ms)</th></tr></thead>
         <tbody id="modelTb"></tbody>
       </table></div>
       <h4 style="margin:16px 0 6px;color:var(--muted)">Lịch sử gọi gần nhất</h4>
@@ -763,10 +796,14 @@ _ADMIN_HTML = r"""<!doctype html>
     <div class="card">
       <div class="row" style="justify-content:space-between">
         <div>
-          <h3 style="margin:0 0 4px">Phản hồi Like / Dislike / Correct từ người dùng (Dữ liệu cải thiện model)</h3>
+          <h3 style="margin:0 0 4px">Phản hồi CLI theo tài khoản và thời gian</h3>
           <div id="fbStats" style="font-size:13px;color:var(--muted)">👍 0 Like · 👎 0 Dislike · ✏️ 0 Correct</div>
         </div>
-        <a href="/api/cli-admin/feedback/export.jsonl"><button class="sec" type="button">Tải JSONL (RL/DPO)</button></a>
+        <select id="ratingFilter" aria-label="Loại phản hồi CLI" onchange="loadAll()">
+          <option value="">Tất cả phản hồi</option><option value="like">Hữu ích</option>
+          <option value="dislike">Chưa hữu ích</option><option value="correct">Có sửa lỗi</option>
+        </select>
+        <a id="feedbackExport" class="sec" download>Tải JSONL theo bộ lọc (tối đa 5.000)</a>
       </div>
       <div class="table-wrap"><table>
         <thead><tr><th>Thời gian</th><th>Username</th><th>Đánh giá</th><th>Model</th><th>Ghi chú / Sửa lỗi</th><th>Tác vụ</th></tr></thead>
@@ -929,6 +966,10 @@ function renderTrend(rows, width) {
     show();
   });
 }
+function coverageCell(r) {
+  const pct = r.requests ? (100 * r.complete / r.requests).toLocaleString('vi-VN', {maximumFractionDigits: 1}) : '0';
+  return `<td>${fmtNum(r.complete)}/${fmtNum(r.requests)} (${pct}%)</td>`;
+}
 let usageVersion = 0;
 async function loadAll() {
   const version = ++usageVersion;
@@ -936,21 +977,30 @@ async function loadAll() {
   const params = new URLSearchParams({username: account.value, days: document.getElementById('daysFilter').value});
   try {
     const sf = (document.getElementById('srcFilter') && document.getElementById('srcFilter').value) || 'all';
+    const model = document.getElementById('modelFilter');
+    const selectedModel = model.value;
+    if (selectedModel) params.set('model', selectedModel.slice(1));
+    const feedbackParams = new URLSearchParams(params);
+    params.set('quality', document.getElementById('qualityFilter').value);
+    feedbackParams.set('rating', document.getElementById('ratingFilter').value);
     const [uRes, aRes, mRes, sRes, fRes] = await Promise.all([
       api('/api/cli-admin/users'),
       api('/api/cli-admin/audit'),
       api('/v1/cli-auth/status'),
       api(`/api/cli-admin/usage/summary?${params}&source=${encodeURIComponent(sf)}`),
-      api('/api/cli-admin/feedback'),
+      api(`/api/cli-admin/feedback?${feedbackParams}`),
     ]);
     showApp(true);
     if (version !== usageVersion) return;
     document.getElementById('usageExport').href = `/api/cli-admin/usage/export.csv?${params}&source=${encodeURIComponent(sf)}`;
     account.replaceChildren(new Option('Tất cả tài khoản', ''), ...(sRes.accounts || []).map(n => new Option(n, n)));
     account.value = params.get('username');
+    model.replaceChildren(new Option('Tất cả mô hình', ''),
+      ...(sRes.models || []).map(n => new Option(n || 'Chưa rõ mô hình', ':' + n)));
+    model.value = selectedModel;
     document.getElementById('accountTb').innerHTML = (sRes.by_account || []).map(r =>
-      `<tr><td>${esc(r.username)}</td>${[r.requests,r.cli,r.ui,r.total,r.errors,r.latency].map(v => `<td>${fmtNum(v)}</td>`).join('')}</tr>`
-    ).join('') || '<tr><td colspan="7">Chưa có lượt gọi trong khoảng này.</td></tr>';
+      `<tr><td>${esc(r.username)}</td><td>${fmtNum(r.requests)}</td>${coverageCell(r)}${[r.cli,r.ui,r.total,r.errors,r.latency].map(v => `<td>${fmtNum(v)}</td>`).join('')}</tr>`
+    ).join('') || '<tr><td colspan="8">Chưa có lượt gọi trong khoảng này.</td></tr>';
     renderTrend(sRes.trend || [], sRes.bucket_seconds);
     const kpi = sRes.kpi || {};
     document.getElementById('usageNotice').textContent = [
@@ -994,22 +1044,23 @@ async function loadAll() {
     document.getElementById('modelTb').innerHTML = (sRes.by_model || []).map(m => `
       <tr>
         <td><code>${esc(m.model || '(unknown)')}</code></td>
-        <td>${fmtNum(m.requests)}</td>
+        <td>${fmtNum(m.requests)}</td>${coverageCell(m)}
         <td>${fmtNum(m.prompt_tokens)}</td>
         <td>${fmtNum(m.completion_tokens)}</td>
         <td><b>${fmtNum(m.total_tokens)}</b></td>
         <td>${m.avg_latency_ms || 0} ms</td>
-      </tr>`).join('') || '<tr><td colspan="6" style="color:var(--muted)">Chưa có dữ liệu sử dụng token.</td></tr>';
+      </tr>`).join('') || '<tr><td colspan="7" style="color:var(--muted)">Chưa có dữ liệu sử dụng token.</td></tr>';
     document.getElementById('usageTb').innerHTML = (sRes.recent || []).map(r => `
       <tr>
         <td>${fmtTs(r.ts)}</td>
         <td><b>${esc(r.username)}</b></td>
         <td><span class="pill ${r.source === 'cli' ? 'ok' : 'off'}">${esc(r.source.toUpperCase())}</span></td>
         <td><code>${esc(r.model || '')}</code></td>
-        <td>${fmtNum(r.prompt_tokens)} / ${fmtNum(r.completion_tokens)} / <b>${fmtNum(r.total_tokens)}</b>${r.counts_complete === 0 ? ' (thiếu số liệu)' : ''}</td>
+        <td>${fmtNum(r.prompt_tokens)} / ${fmtNum(r.completion_tokens)} / <b>${fmtNum(r.total_tokens)}</b>${r.counts_complete === 0 ? ' (thiếu số liệu)' : r.counts_complete == null ? ' (chưa rõ)' : ''}</td>
         <td>${Math.round(r.latency_ms || 0)} ms</td>
         <td>${esc(r.task_preview || '')}</td>
       </tr>`).join('') || '<tr><td colspan="7" style="color:var(--muted)">Chưa có lượt gọi nào.</td></tr>';
+    document.getElementById('feedbackExport').href = `/api/cli-admin/feedback/export.jsonl?${feedbackParams}`;
     const fs = (fRes && fRes.stats) || {};
     document.getElementById('fbStats').textContent =
       `👍 ${fmtNum(fs.likes)} Like · 👎 ${fmtNum(fs.dislikes)} Dislike · ✏️ ${fmtNum(fs.corrects)} Correct (Tổng: ${fmtNum(fs.total)})`;
@@ -1207,14 +1258,14 @@ def build_cli_users_router(store: CliUserStore) -> APIRouter:
         return {"ok": True, "username": username, "token_limit_daily": body.token_limit_daily}
 
     @router.get("/api/cli-admin/usage/summary")
-    def admin_usage_summary(request: Request, source: str = "all", username: str = "", days: int = 0):
+    def admin_usage_summary(request: Request, source: str = "all", username: str = "", days: int = 0, model: str | None = None, quality: str = "all"):
         _require_admin(request)
-        return store.usage_summary(source_filter=source, username=username, days=days)
+        return store.usage_summary(source_filter=source, username=username, days=days, model=model, quality=quality)
 
     @router.get("/api/cli-admin/usage/export.csv")
-    def admin_usage_export(request: Request, source: str = "all", username: str = "", days: int = 0):
+    def admin_usage_export(request: Request, source: str = "all", username: str = "", days: int = 0, model: str | None = None, quality: str = "all"):
         _require_admin(request)
-        csv_text = store.export_usage_csv(source, username, days)
+        csv_text = store.export_usage_csv(source, username, days, model, quality)
         return Response(
             content=csv_text,
             media_type="text/csv; charset=utf-8",
@@ -1253,15 +1304,15 @@ def build_cli_users_router(store: CliUserStore) -> APIRouter:
         return JSONResponse(res, headers={"Cache-Control": "no-store"})
 
     @router.get("/api/cli-admin/feedback")
-    def admin_list_feedback(request: Request):
+    def admin_list_feedback(request: Request, username: str = "", days: int = 0, rating: str = "", model: str | None = None):
         _require_admin(request)
-        return store.list_feedback(100)
+        return store.list_feedback(100, username=username, days=days, rating=rating, model=model)
 
     @router.get("/api/cli-admin/feedback/export.jsonl")
-    def admin_export_feedback(request: Request):
+    def admin_export_feedback(request: Request, username: str = "", days: int = 0, rating: str = "", model: str | None = None):
         _require_admin(request)
         return Response(
-            content=store.export_feedback_jsonl(),
+            content=store.export_feedback_jsonl(username=username, days=days, rating=rating, model=model),
             media_type="application/x-ndjson; charset=utf-8",
             headers={"Content-Disposition": 'attachment; filename="agent_office_feedback.jsonl"'},
         )

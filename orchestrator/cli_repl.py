@@ -66,6 +66,36 @@ def load_current(args, sid):
     return rec if rec["repo"] == str(Path(args.repo).resolve()) else None
 
 
+def role_usage(totals, runs):
+    """Partition conversation counters. Never add child totals to their parent's ledger."""
+    keys = ("calls", "prompt_tokens", "completion_tokens")
+
+    def valid(row):
+        return (isinstance(row, dict) and isinstance(row.get("counts_complete"), bool)
+                and all(type(row.get(k)) is int and row[k] >= 0 for k in keys)
+                and (row["calls"] > 0 or not (row["prompt_tokens"] or row["completion_tokens"])))
+
+    if not valid(totals) or not isinstance(runs, list):
+        return None
+    remaining = {k: totals[k] for k in keys}
+    groups = {}
+    for run in runs:
+        if not valid(run):
+            return None
+        role = run.get("role")
+        if not isinstance(role, str) or not role.strip() or role == "main":
+            return None
+        group = groups.setdefault(role, dict.fromkeys(keys, 0))
+        for k in keys:
+            group[k] += run[k]
+            remaining[k] -= run[k]
+        group["counts_complete"] = group.get("counts_complete", True) and run["counts_complete"]
+    remaining["counts_complete"] = totals["counts_complete"]
+    if not valid(remaining):
+        return None
+    return {"main": remaining, **groups}
+
+
 def session_info(args, command, sid):
     if command == "/sessions":
         rows = sessions(args)
@@ -85,13 +115,47 @@ def session_info(args, command, sid):
         runs = rec["state"].get("sub_agent_runs", [])
         for r in runs:
             status = "xong" if r.get("ok", True) else "lỗi"
+            tokens = r.get("prompt_tokens", 0) + r.get("completion_tokens", 0)
+            count = f"{tokens:,}" if r.get("counts_complete") else (f"≥{tokens:,}" if tokens else "—")
             print(f"{r['role']} · {status} · {r.get('effort', '—')} · {r.get('turns', 0)} lượt · "
-                  f"{r.get('latency_ms', 0)/1000:.2f}s · {clean(r.get('summary', ''))[:160]}")
+                  f"{count} token · {r.get('latency_ms', 0)/1000:.2f}s · {clean(r.get('summary', ''))[:160]}")
         if not runs:
             print("Phiên chưa ghi nhận agent con.")
     else:
         usage = rec["trace"].get("telemetry")
-        print(json.dumps(usage, ensure_ascii=False, indent=2) if usage else "Chưa có số liệu model.")
+        totals = rec["trace"].get("session_telemetry")
+        runs = (rec.get("state") or {}).get("sub_agent_runs", [])
+        roles = role_usage(totals, runs)
+        if command == "/usage json" or getattr(args, "json", False):
+            print(json.dumps({"last_turn": usage, "conversation": totals, "by_role": roles}, ensure_ascii=False, indent=2))
+            return
+        if not totals:
+            print(json.dumps(usage, ensure_ascii=False, indent=2) if usage else "Chưa có số liệu model.")
+            return
+        for label, values in (("Lượt gần nhất", usage), ("Cả hội thoại", totals)):
+            if not values:
+                continue
+            pt, ct = values["prompt_tokens"], values["completion_tokens"]
+            suffix = " (thiếu số liệu)" if values["calls"] and not values.get("counts_complete") else ""
+            print(f"{label} · {values['calls']} lần gọi · {pt:,} vào + {ct:,} ra = {pt+ct:,} token{suffix}"
+                  f" · {values['latency_ms_total']/1000:.2f}s")
+        if runs and roles is None:
+            print("Không đủ số liệu để phân bổ token theo vai trò.")
+        elif runs:
+            print("Phân bổ trong tổng hội thoại")
+            for role, row in roles.items():
+                if not row["calls"]:
+                    continue
+                label = "Agent chính và phần chưa phân loại" if role == "main" else clean(role)
+                pt, ct = row["prompt_tokens"], row["completion_tokens"]
+                suffix = "" if row["counts_complete"] else " (thiếu số liệu)"
+                print(f"  {label} · {row['calls']} lần gọi · {pt:,} vào + {ct:,} ra = {pt+ct:,} token{suffix}")
+        if totals["cached_prompt_tokens"]:
+            print(f"Token đầu vào từ cache: {totals['cached_prompt_tokens']:,} ({totals['cache_hit_rate']:.1%})")
+        if totals["cost_usd"]:
+            print(f"Chi phí ước tính theo cấu hình: {totals['cost_usd']:.6f} USD")
+        if totals["errors"] or totals["retries"]:
+            print(f"Lỗi: {totals['errors']} · Thử lại: {totals['retries']}")
 
 
 def confirm_restore(repo, target):
@@ -254,7 +318,9 @@ def input_reader(args, builtins):
             if " " in prefix:
                 return
             if command not in options:
-                if command == "/agent":
+                if command == "/usage":
+                    options[command] = [("json", "Dữ liệu chi tiết")]
+                elif command == "/agent":
                     options[command] = [(name, clean(a.description)) for name, a in discover_agents(args.repo).items()]
                 elif command == "/model":
                     choices = ["auto", *getattr(args, "model_choices", [])]

@@ -211,6 +211,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--permission-mode", choices=["default", "acceptEdits", "plan", "bypassPermissions"],
                         default=None, help="Chế độ quyền kiểu Claude Code (mặc định lấy từ settings.json)")
     parser.add_argument("--interactive", action="store_true", help="Mở phiên tương tác hỗ trợ /like, /dislike và /correct")
+    parser.add_argument(
+        "--require-verified",
+        action="store_true",
+        default=False,
+        help="Chỉ thoát 0 khi lượt chạy hiện tại kết thúc với verification_status=verified và test receipt hợp lệ khớp workspace",
+    )
     return parser
 
 
@@ -645,6 +651,7 @@ _LAST_TURN = {"task": "", "answer": "", "model": "", "session_id": ""}
 
 def _sync_remote_feedback(rating: str, *, tag: str = "", note: str = "", session_id: str = "") -> bool:
     """Best-effort sync of /like, /dislike, /correct to the Admin UI server for centralized RL/DPO collection."""
+    turn = _LAST_TURN if session_id == _LAST_TURN.get("session_id") else {}
     try:
         home = Path(os.environ.get("AO_CLI_HOME") or (Path.home() / ".agent-office"))
         sess_path = home / "cli_session.json"
@@ -665,10 +672,10 @@ def _sync_remote_feedback(rating: str, *, tag: str = "", note: str = "", session
                     "rating": rating,
                     "tag": tag or "",
                     "note": note or "",
-                    "model": _LAST_TURN.get("model") or os.environ.get("AO_CLI_LOCKED_MODEL") or "",
-                    "session_id": session_id or _LAST_TURN.get("session_id") or "",
-                    "task_preview": _LAST_TURN.get("task") or "",
-                    "answer_preview": _LAST_TURN.get("answer") or "",
+                    "model": turn.get("model") or "",
+                    "session_id": session_id,
+                    "task_preview": turn.get("task") or "",
+                    "answer_preview": turn.get("answer") or "",
                 },
             )
             return r.status_code == 200
@@ -677,13 +684,20 @@ def _sync_remote_feedback(rating: str, *, tag: str = "", note: str = "", session
 
 
 def _interactive_feedback(args: argparse.Namespace, session_id: str | None, command: str, note: str = "") -> int:
-    parts = shlex.split(note) if note else []
-    tag = parts.pop(0) if parts and parts[0] in FEEDBACK_TAGS else None
-    detail = " ".join(parts)
+    head, _, rest = note.strip().partition(" ")
+    tag = head if head in FEEDBACK_TAGS else None
+    detail = rest.strip() if tag else note.strip()
+    if command == "/correct" and not detail:
+        print("Hãy nhập nội dung sửa sau /correct.", file=sys.stderr)
+        return 2
+    try:
+        screen_feedback_input(note=detail, tag=tag)
+    except UnsafeFeedbackError as exc:
+        print(f"Không ghi được phản hồi: {exc}", file=sys.stderr)
+        return 2
     if command == "/correct":
         rating = "dislike"
         remote_rating = "correct"
-        detail = detail or "Please follow this correction: " + note
     elif command in ("/like", "/up"):
         rating = "like"
         remote_rating = "like"
@@ -704,10 +718,13 @@ def _interactive_feedback(args: argparse.Namespace, session_id: str | None, comm
                     details={"tag": tag, "note": detail[:1000]},
                 )
             local_ok = True
-        except (UnsafeFeedbackError, SessionNotFoundError, ValueError) as exc:
-            if not _LAST_TURN.get("task"):
+        except SessionNotFoundError as exc:
+            if session_id != _LAST_TURN.get("session_id") or not _LAST_TURN.get("task"):
                 print(f"Không ghi được phản hồi: {exc}", file=sys.stderr)
                 return 2
+        except ValueError as exc:
+            print(f"Không ghi được phản hồi: {exc}", file=sys.stderr)
+            return 2
         finally:
             store.close()
     synced = _sync_remote_feedback(remote_rating, tag=tag or "", note=detail, session_id=session_id or "")
@@ -734,7 +751,7 @@ _REPL_BUILTINS = {
     "/back": "Quay lại phiên trước khi gọi agent hoặc chuyển phiên",
     "/context": "Số tin nhắn và dung lượng ngữ cảnh đã lưu",
     "/cost": "Tổng token của lần mở CLI này và số liệu phiên đang chọn",
-    "/usage": "Số liệu model đã lưu của phiên đang chọn",
+    "/usage [json]": "Token lượt gần nhất và cả hội thoại, kể cả sau /resume",
     "/undo [tệp]": "Xem và xác nhận bỏ thay đổi chưa stage",
     "/tasks": "Kết quả và thời gian của từng agent con",
     "/model-effort <auto|low|medium|high|xhigh>": "Tên khác của /effort",
@@ -834,9 +851,10 @@ def _apply_slash_workflow(
     if cmd == "/cost":
         tot = _SESSION_USAGE["prompt_tokens"] + _SESSION_USAGE["completion_tokens"]
         print(
-            f"[/cost] Phiên này: {_SESSION_USAGE['turns']} lượt | "
+            f"[/cost] Từ lúc mở CLI: {_SESSION_USAGE['turns']} lượt | "
             f"prompt={_SESSION_USAGE['prompt_tokens']:,} | completion={_SESSION_USAGE['completion_tokens']:,} | "
             f"tổng={tot:,} tokens | latency={_SESSION_USAGE['latency_ms']/1000.0:.1f}s"
+            + (" (thiếu số liệu)" if _SESSION_USAGE.get("incomplete") else "")
         )
         return (True, None)
 
@@ -850,6 +868,8 @@ def _apply_slash_workflow(
         os.environ["AO_CLI_E4_PROTOCOL"] = "1"
         os.environ["AO_CLI_LEAN_TOOLS"] = "1"
         os.environ["AO_CLI_TX_EDIT"] = "1"
+        os.environ.setdefault("AO_CLI_SUCCESS_REPEAT_GUARD", "1")
+        os.environ.setdefault("AO_CLI_LENGTH_FINISH_HYGIENE", "1")
         print("[/auto] Đã bật chế độ tự động (permission=acceptEdits, E4_LEAN=ON).")
         return (True, rest if rest else None)
 
@@ -915,10 +935,14 @@ def _apply_slash_workflow(
         return (True, None)
 
     if cmd == "/status":
+        from orchestrator.cli_spec import r9_enabled
+        defaults = os.environ.get("AO_CLI_E3_DEFAULT", "1").strip() != "0"
+        tester = ("advisory" if r9_enabled("AO_CLI_ADV_TESTER_ADVISORY") else "blocking") if r9_enabled("AO_CLI_ADV_TESTER") else "off"
         print(
             f"version=v{CLI_VERSION} | mode={args.mode} | model={_active_model(args)} | "
             f"effort={getattr(args, 'model_effort', 'auto')} | sub-agent={getattr(args, 'sub_agent_effort', 'auto')} | permission={args.permission_mode or 'default'} | "
             f"sandbox={args.sandbox or os.environ.get('AO_CLI_SANDBOX', 'bwrap')} | "
+            f"E3-default={int(defaults)} | tester={tester} | "
             f"E4_LEAN={os.environ.get('AO_CLI_E4_PROTOCOL', '0')}/{os.environ.get('AO_CLI_LEAN_TOOLS', '0')} | "
             f"session={last_session or '(new)'} | repo={Path(args.repo).resolve()}"
         )
@@ -950,6 +974,8 @@ def _report_cli_usage(result: object, task: str) -> None:
     lat = float(tel.get("latency_ms_total") or 0.0)
     model = str(trace.get("model_id") or os.environ.get("AO_CLI_LOCKED_MODEL") or "")
     _SESSION_USAGE["turns"] += 1
+    if tel.get("calls") and not tel.get("counts_complete"):
+        _SESSION_USAGE["incomplete"] = True
     _SESSION_USAGE["prompt_tokens"] += pt
     _SESSION_USAGE["completion_tokens"] += ct
     _SESSION_USAGE["latency_ms"] += lat
@@ -957,6 +983,9 @@ def _report_cli_usage(result: object, task: str) -> None:
     _LAST_TURN["answer"] = " ".join(str(getattr(result, "answer", "") or "").split())[:400]
     _LAST_TURN["model"] = model
     _LAST_TURN["session_id"] = str(getattr(result, "session_id", "") or "")
+    # A deterministic tier-zero reply has no provider usage to report.
+    if getattr(result, "tier", None) == 0 and not (tel.get("calls") or pt or ct):
+        return
     try:
         home = Path(os.environ.get("AO_CLI_HOME") or (Path.home() / ".agent-office"))
         sess_path = home / "cli_session.json"
@@ -1067,6 +1096,8 @@ def _run_interactive(args: argparse.Namespace) -> int:
     _print_repl_banner(args)
     read_line = input_reader(args, _REPL_BUILTINS)
     last_session: str | None = None
+    _LAST_TURN.clear()
+    recent_turns = {}
     history: list[tuple[str, bool]] = []
     pending_compact = False
     task_index = 0
@@ -1080,7 +1111,7 @@ def _run_interactive(args: argparse.Namespace) -> int:
             continue
         if not line:
             continue
-        if line in ("/sessions", "/context", "/cost", "/usage", "/tasks"):
+        if line in ("/sessions", "/context", "/cost", "/usage", "/usage json", "/tasks"):
             if line == "/cost":
                 _apply_slash_workflow(args, line, last_session=last_session)
             session_info(args, line, last_session)
@@ -1090,6 +1121,8 @@ def _run_interactive(args: argparse.Namespace) -> int:
                 sid, compact = history.pop()
                 if sid != last_session and load_current(args, sid):
                     last_session, pending_compact = sid, compact
+                    _LAST_TURN.clear()
+                    _LAST_TURN.update(recent_turns.get(sid, {}))
                     print(f"Đã quay lại phiên {sid}.")
                     break
             else:
@@ -1112,6 +1145,8 @@ def _run_interactive(args: argparse.Namespace) -> int:
                     if last_session:
                         history.append((last_session, pending_compact))
                     last_session, pending_compact = sid, False
+                    _LAST_TURN.clear()
+                    _LAST_TURN.update(recent_turns.get(sid, {}))
                 print(f"Đã chọn phiên {sid}. Gửi yêu cầu tiếp theo để tiếp tục.")
             else:
                 print("Không tìm thấy phiên trong thư mục này. Gõ /sessions.")
@@ -1121,7 +1156,8 @@ def _run_interactive(args: argparse.Namespace) -> int:
         if line in {"/clear", "/new"}:
             if last_session:
                 history.append((last_session, pending_compact))
-            last_session = None
+            last_session, pending_compact = None, False
+            _LAST_TURN.clear()
             print("Đã bắt đầu hội thoại mới.")
             continue
         if line == "/compact":
@@ -1132,13 +1168,8 @@ def _run_interactive(args: argparse.Namespace) -> int:
             if last_session is None and not _LAST_TURN.get("task"):
                 print("Hãy gửi một tác vụ trước khi đánh giá.", file=sys.stderr)
                 continue
-            try:
-                parts = shlex.split(line)
-            except ValueError as exc:
-                print(f"Cú pháp phản hồi không hợp lệ: {exc}", file=sys.stderr)
-                continue
-            command = parts[0]
-            _interactive_feedback(args, last_session, command, " ".join(parts[1:]))
+            command, _, note = line.partition(" ")
+            _interactive_feedback(args, last_session, command, note)
             continue
         if line.startswith("/"):
             handled_wf, wf_task = _apply_slash_workflow(args, line, last_session=last_session)
@@ -1188,12 +1219,21 @@ def _run_interactive(args: argparse.Namespace) -> int:
             nested.append("--json")
         if args.trace:
             nested.append("--trace")
+        if getattr(args, "require_verified", False):
+            nested.append("--require-verified")
         if args.backend != "native" and not follow_up:
             nested.extend(["--backend", args.backend])
         code = main([*nested, "--", line])
         if code and not follow_up and not load_current(args, last_session):
             last_session, pending_compact = previous_session, previous_compact
+            _LAST_TURN.clear()
+            _LAST_TURN.update(recent_turns.get(last_session, {}))
             continue
+        if _LAST_TURN.get("session_id") == last_session:
+            recent_turns.pop(last_session, None)
+            recent_turns[last_session] = dict(_LAST_TURN)
+            if len(recent_turns) > 20:
+                recent_turns.pop(next(iter(recent_turns)))
         if role and previous_session:
             history.append((previous_session, previous_compact))
             if not args.json:
@@ -1433,6 +1473,24 @@ def _require_login_or_exit() -> int | None:
     return None
 
 
+# code_blind7 (bench/code_blind7/PREREG.md, 2026-12-14): E3 won every preregistered gate (+53.3 pp accepted&pass,
+# error share 5.1 % vs 18.9 %, FRR 10.8 %) -> shipped as the CLI default. Any flag set in the environment still wins
+# (e.g. AO_CLI_ADV_TESTER=0); AO_CLI_E3_DEFAULT=0 restores the previous defaults (D0).
+E3_DEFAULT_FLAGS = {
+    "AO_CLI_R7": "0", "AO_CLI_CHECK_DIGEST": "1", "AO_CLI_LS_EMPTY_DOT": "1", "AO_CLI_DEVNULL_OK": "1",
+    "AO_CLI_LENGTH_RECOVERY_V2": "1", "AO_CLI_FINALIZE_ON_BUDGET": "1",
+    "AO_CLI_ADV_TESTER": "1", "AO_CLI_ADV_TESTER_ADVISORY": "1",
+}
+
+
+def apply_e3_defaults(env: dict | None = None) -> None:
+    env = os.environ if env is None else env
+    if env.get("AO_CLI_E3_DEFAULT", "1").strip() == "0":
+        return
+    for k, v in E3_DEFAULT_FLAGS.items():
+        env.setdefault(k, v)
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     from orchestrator.cli_updater import (
@@ -1550,6 +1608,7 @@ def main(argv: list[str] | None = None) -> int:
         if maint_msg:
             raise ModelMaintenanceError(maint_msg, status=503, attempts=0)
         persist = bool(args.session or args.session_db or args.resume is not None)
+        require_verified = bool(getattr(args, "require_verified", False))
         if args.resume is not None:
             runner = CliAgentRunner(
                 repo=args.repo,
@@ -1567,6 +1626,7 @@ def main(argv: list[str] | None = None) -> int:
                 permission_mode=args.permission_mode,
                 session_db=args.session_db,
                 persist_session=True,
+                require_verified=require_verified,
             )
             result = runner.resume(args.resume, follow_up=task or None, attachments=attachments,
                                    compact=bool(getattr(args, "compact", False)))
@@ -1590,6 +1650,7 @@ def main(argv: list[str] | None = None) -> int:
                 session_db=args.session_db,
                 session_id=args.session,
                 persist_session=persist,
+                require_verified=require_verified,
             )
         else:
             runner = CliAgentRunner(
@@ -1609,6 +1670,7 @@ def main(argv: list[str] | None = None) -> int:
                 session_db=args.session_db,
                 session_id=args.session,
                 persist_session=persist,
+                require_verified=require_verified,
             )
             result = runner.run(task, agent_role=args.agent) if args.agent else runner.run(task, attachments=attachments)
     except Exception as exc:  # noqa: BLE001
@@ -1639,6 +1701,17 @@ def main(argv: list[str] | None = None) -> int:
     else:
         stream = sys.stderr if result.blocked else sys.stdout
         print(result.answer, file=stream)
+        if result.files_edited and result.verification_status != "verified":
+            print(
+                f"Cảnh báo: Đã sửa {len(result.files_edited)} tệp nhưng kết quả chưa được xác minh "
+                f"(verification_status={result.verification_status or 'unchecked'}).",
+                file=sys.stderr,
+            )
+        if getattr(args, "require_verified", False) and not result.ok and not result.blocked:
+            reason = result.limitations or (
+                f"Yêu cầu --require-verified chưa đạt (verification_status={result.verification_status or 'unchecked'})."
+            )
+            print(f"Lỗi xác minh (--require-verified): {reason}", file=sys.stderr)
         if spinner is not None and spinner._enabled:
             step_txt = f" | {spinner.steps_done} bước" if spinner.steps_done else ""
             print(f"\x1b[2m─ Hoàn tất trong {spinner.elapsed:.1f}s{step_txt} | mode={result.mode} │ Gõ /like, /dislike [lý do] hoặc /correct <sửa> để góp ý ─\x1b[0m", file=sys.stderr)
@@ -1650,5 +1723,11 @@ def main(argv: list[str] | None = None) -> int:
     return result.exit_code
 
 
+def cli_entry() -> int:
+    """Console-script / __main__ entry: ship the code_blind7 winner (E3) as default, then run. main() stays env-pure for tests."""
+    apply_e3_defaults()
+    return main()
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(cli_entry())

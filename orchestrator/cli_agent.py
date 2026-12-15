@@ -34,7 +34,7 @@ from .cli_sessions import CliSessionStore, SessionBusyError, SessionNotFoundErro
 from .cli_e4_protocol import E4ProtocolController, ProbeReport, e4_protocol_enabled, run_deterministic_probes
 from .cli_settings import PERMISSION_MODES, evaluate_permission, load_settings, run_hooks
 from .cli_tools import _rel_posix as _tools_rel_posix, _safe_repo_path as _tools_safe_path
-from .cli_spec import (coverage_gaps, current_files, extract_examples, extract_requirements, fail_before_fix,
+from .cli_spec import (E4_MAX_EXAMPLES, coverage_gaps, current_files, extract_examples, extract_requirements, fail_before_fix,
                        boundary_hints, boundary_hints_block, r7_enabled, r8_enabled, r9_enabled, requirements_block, run_examples, run_pytest_receipts, snapshot_sources)
 
 # R8 check digest keys copied into auto-check observations (offloaded check results keep them top-level)
@@ -97,7 +97,7 @@ from .cli_tools import (
     validate_tool_args,
     _record_read,
 )
-from .cli_model import CallUsage, ModelAdapter, TelemetryLedger, observe_call
+from .cli_model import CallUsage, ModelAdapter, TelemetryLedger, observe_call, session_totals
 from .ollama_client import open_model
 from .safeguard import format_untrusted_attachments, inspect_input, normalize_for_safety
 from .tiered_dispatch import (
@@ -359,6 +359,31 @@ def _messages_char_size(messages: list[dict]) -> int:
     return total
 
 
+_QUESTION_RE = re.compile(
+    r"\?|\b(?:gi|la gi|nhu the nao|the nao|tai sao|vi sao|muc dich|giai thich|o dau|bao nhieu|co phai|"
+    r"what|why|how|explain|which|where|purpose|describe)\b")
+_ACTION_RE = re.compile(
+    r"\b(?:sua|fix|them|viet|tao|implement|refactor|cap nhat|update|xoa|doi ten|doi|chinh|bo sung|cai dat|install|"
+    r"add|create|write|change|remove|delete|rename|migrate|toi uu|optimi[sz]e|hoan thien|ap dung|chay|run|build|"
+    r"generate|commit|deploy|format|patch|convert|chuyen)\b")
+
+
+_EDIT_CLAIM_RE = re.compile(
+    r"\b(?:da tao (?:file|tep|module)|da sua (?:file|tep|code|loi|ham)|da them .{0,40} vao (?:file|tep)|da ghi (?:file|tep)|"
+    r"i (?:have )?(?:created|modified|edited|fixed|updated) (?:the )?(?:file|code|bug))")
+
+
+def claims_unmade_edit(summary: str) -> bool:
+    """True when a finish summary claims file changes ("Đã tạo file run.py", "I fixed the bug")."""
+    return bool(_EDIT_CLAIM_RE.search(normalize_for_safety(summary or "")))
+
+
+def is_question_only(text: str | None) -> bool:
+    """True for a pure question about the repo ("dự án này làm gì?", "what does X do") with no change/run verb."""
+    folded = normalize_for_safety(text or "")
+    return bool(folded.strip()) and bool(_QUESTION_RE.search(folded)) and not _ACTION_RE.search(folded)
+
+
 def compact_messages(
     messages: list[dict],
     *,
@@ -366,6 +391,7 @@ def compact_messages(
     todos: list[dict] | None = None,
     files_edited: list[str] | None = None,
     keep_recent: int = 4,
+    active_prompt: str | None = None,
 ) -> tuple[list[dict], bool]:
     """Compact middle conversation turns when character size exceeds `budget_chars`.
 
@@ -418,7 +444,15 @@ def compact_messages(
         summary_parts.append("Modified file ledger: " + json.dumps(list(dict.fromkeys(files_edited)), ensure_ascii=False))
 
     compacted_msg = {"role": "system", "content": "\n".join(summary_parts)}
-    return [messages[0], messages[1], compacted_msg, *recent], True
+    out = [messages[0], messages[1], compacted_msg]
+    # A follow-up turn (REPL/resume) appends the user's CURRENT request after messages[1] (the session's first goal).
+    # Dropping it made the model answer the stale first goal ("hi") and even continue unrelated WIP in the repo.
+    ap = (active_prompt or "").strip()
+    if ap and ap[:200] not in str(messages[1].get("content") or "") and not any(
+            m.get("role") == "user" and ap[:200] in str(m.get("content") or "") for m in recent):
+        out.append({"role": "user", "content": "[Yêu cầu HIỆN TẠI của người dùng (giữ nguyên văn sau khi nén ngữ cảnh) "
+                                               "— trả lời/thực hiện đúng yêu cầu này]\n" + ap[:8000]})
+    return [*out, *recent], True
 
 
 @dataclass
@@ -447,6 +481,8 @@ class CliRunResult:
     stuck_detected: bool = False
     session_id: str | None = None
     resumed_from: str | None = None
+    verification_status: str = ""
+    verification_receipt: dict | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -474,6 +510,8 @@ class CliRunResult:
             "stuck_detected": self.stuck_detected,
             "session_id": self.session_id,
             "resumed_from": self.resumed_from,
+            "verification_status": self.verification_status,
+            "verification_receipt": copy.deepcopy(self.verification_receipt),
         }
 
 
@@ -551,8 +589,10 @@ class CliAgentRunner:
         user_settings: bool = True,
         model_effort: str = "auto",
         sub_agent_effort: str = "auto",
+        require_verified: bool = False,
     ):
         self.repo = Path(repo).resolve()
+        self.require_verified = bool(require_verified)
         self.extra_pre_hooks = list(extra_pre_hooks)   # embedder gates (e.g. the Office approval policy), run last
         if not self.repo.is_dir():
             raise ValueError(f"Không tìm thấy thư mục repo: {self.repo}")
@@ -826,6 +866,92 @@ class CliAgentRunner:
                 return path
         return None
 
+    def _evaluate_verification(
+        self,
+        state: ToolSessionState,
+        *,
+        current_run_id: str,
+        verified_done: bool,
+    ) -> tuple[str, dict | None, str]:
+        """Validate verification status & receipt against current run and current workspace."""
+        tampered = self._protected_ok()
+        raw_status = str((state.finish_result or {}).get("verification_status") or "").strip()
+        receipt = state.verification_receipt if isinstance(state.verification_receipt, dict) else None
+
+        same_run = bool(receipt and receipt.get("run_id") == current_run_id)
+        hash_matches = bool(
+            receipt
+            and receipt.get("workspace_hash")
+            == workspace_content_hash(state.repo, ignore=state.fingerprint_ignore)
+        )
+        receipt_current = bool(
+            receipt
+            and same_run
+            and tampered is None
+            and not state.edited_since_check
+            and hash_matches
+        )
+        receipt_passing = bool(
+            receipt_current
+            and receipt.get("exit_code") == 0
+            and receipt.get("tests_ran") is True
+            and receipt.get("execution_complete") is True
+            and (not self.check or receipt.get("check_kind") == "configured")
+        )
+
+        if tampered is not None:
+            status = "verification_failed"
+        elif raw_status in {
+            "unverified_no_tests",
+            "unchecked",
+            "partially_verified",
+            "verification_failed",
+            "adversarial_failed",
+            "verified_with_caveat",
+        }:
+            status = raw_status
+        elif raw_status == "verified":
+            if verified_done and receipt_passing:
+                status = "verified"
+            elif same_run and hash_matches and receipt is not None and receipt.get("tests_ran") is False:
+                status = "unverified_no_tests"
+            elif same_run and receipt is not None and (
+                receipt.get("exit_code") != 0 or receipt.get("execution_complete") is not True
+            ):
+                status = "verification_failed"
+            else:
+                status = "unchecked"
+        else:
+            status = "unchecked"
+
+        exposed_receipt = copy.deepcopy(receipt) if (receipt_current and status != "unchecked") else None
+        if status == "verified" and not receipt_passing:
+            status = "unchecked"
+            exposed_receipt = None
+
+        failure_reason = ""
+        if status != "verified" or not verified_done or not receipt_passing:
+            if tampered is not None:
+                failure_reason = f"Tệp kiểm thử được bảo vệ đã bị thay đổi: {tampered}"
+            elif not verified_done:
+                failure_reason = f"Chưa hoàn tất xác minh cho lượt chạy hiện tại (verification_status={status})."
+            elif not receipt:
+                failure_reason = "Thiếu verification receipt cho lượt chạy hiện tại (--require-verified)."
+            elif not same_run:
+                failure_reason = "Verification receipt thuộc phiên cũ (--resume), cần chạy lại kiểm thử ở lượt chạy hiện tại."
+            elif state.edited_since_check or not hash_matches:
+                failure_reason = "Workspace đã thay đổi sau lần kiểm thử gần nhất (verification STALE)."
+            elif receipt.get("tests_ran") is not True:
+                failure_reason = "Lệnh kiểm thử chạy 0 test (unverified_no_tests), chưa đáp ứng --require-verified."
+            elif receipt.get("exit_code") != 0 or receipt.get("execution_complete") is not True:
+                failure_reason = f"Kiểm thử chưa hoàn tất sạch (exit_code={receipt.get('exit_code')})."
+            elif self.check and receipt.get("check_kind") != "configured":
+                failure_reason = "Verification receipt không đến từ lệnh --check đã cấu hình."
+            else:
+                failure_reason = f"Yêu cầu trạng thái verified nhưng nhận `{status}` (--require-verified)."
+
+        return status, exposed_receipt, failure_reason
+
     def _run_sub_agent(
         self,
         role: str,
@@ -1008,6 +1134,8 @@ class CliAgentRunner:
             "effort": child_cfg.model_effort,
             "latency_ms": round((time.monotonic() - started) * 1000, 1),
             "tools_invoked": list(sub_state.tools_invoked),
+            "calls": len(self.telemetry.calls) - first_call,
+            "counts_complete": all(c.counts_complete for c in self.telemetry.calls[first_call:]),
             "prompt_tokens": sum(c.prompt_tokens for c in self.telemetry.calls[first_call:]),
             "completion_tokens": sum(c.completion_tokens for c in self.telemetry.calls[first_call:]),
             "files_read": sorted(sub_state.files_read),
@@ -1134,6 +1262,7 @@ class CliAgentRunner:
             kwargs["sandbox_mode"] = self.sandbox_mode
         state = ToolSessionState(**kwargs)
         state.session_id = self.session_id
+        state.current_run_id = None
         db = getattr(self.session_store, "db_path", None)
         if db is not None:   # harness-owned files never invalidate the verification receipt
             state.fingerprint_ignore.update(str(Path(f"{db}{sfx}").resolve()) for sfx in ("", "-wal", "-shm", "-journal"))
@@ -1157,6 +1286,9 @@ class CliAgentRunner:
 
         def _pre_hook(sess: ToolSessionState, t_name: str, args: dict[str, Any]) -> dict[str, Any] | None:
             self._emit_step(f"[tool:pre] {t_name}")
+            if t_name in ("bash", "run_command", "run_check"):
+                with sess._lock:  # noqa: SLF001
+                    sess._pre_receipt_obj = sess.verification_receipt
             if t_name == "read_file":
                 rel = str(args.get("path") or "").strip()
                 with sess._lock:  # noqa: SLF001
@@ -1178,6 +1310,17 @@ class CliAgentRunner:
             return self._settings_gate(sess, t_name, args)
 
         def _post_hook(sess: ToolSessionState, t_name: str, args: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+            if t_name in ("bash", "run_command", "run_check"):
+                with sess._lock:  # noqa: SLF001
+                    pre_receipt = getattr(sess, "_pre_receipt_obj", None)
+                    run_id = getattr(sess, "current_run_id", None)
+                    if (
+                        run_id is not None
+                        and result.get("passed") is True
+                        and isinstance(sess.verification_receipt, dict)
+                        and sess.verification_receipt is not pre_receipt
+                    ):
+                        sess.verification_receipt["run_id"] = run_id
             result = self._post_tool_hooks(sess, t_name, args, result)
             if t_name in ("read_file", "office_search_read", "edit_file", "write_file") and result.get("ok") \
                     and os.environ.get("AO_CLI_NESTED_MEMORY", "1") != "0":
@@ -1221,9 +1364,15 @@ class CliAgentRunner:
         return state
 
     @staticmethod
-    def _serialize_session_state(state: ToolSessionState, *, loop_phases: list[str], sub_agent_runs: list[dict]) -> dict[str, Any]:
+    def _serialize_session_state(
+        state: ToolSessionState,
+        *,
+        loop_phases: list[str],
+        sub_agent_runs: list[dict],
+        active_user_prompt: str | None = None,
+    ) -> dict[str, Any]:
         with state._lock:  # noqa: SLF001
-            return {
+            out = {
                 "read_files": sorted(state.read_files),
                 "read_snapshots": copy.deepcopy(state.read_snapshots),
                 "files_read": list(state.files_read),
@@ -1241,6 +1390,9 @@ class CliAgentRunner:
                 "loop_phases": list(loop_phases),
                 "sub_agent_runs": copy.deepcopy(sub_agent_runs),
             }
+            if active_user_prompt is not None:
+                out["active_user_prompt"] = active_user_prompt
+            return out
 
     def run(
         self,
@@ -1250,6 +1402,12 @@ class CliAgentRunner:
         session_id: str | None = None,
         agent_role: str | None = None,
     ) -> CliRunResult:
+        first_call = len(self.telemetry.calls)
+        self._pending_mentions = []
+        self._spec_examples = []
+        self._spec_reqs = []
+        self._adv = {"done": False, "kept": [], "src": None, "fails": []}
+        self._stop_hook_blocks = 0
         task_text = (task or "").strip()
         if not task_text and not attachments:
             raise ValueError("Cần nhập yêu cầu tác vụ hoặc tệp đính kèm.")
@@ -1274,6 +1432,8 @@ class CliAgentRunner:
                                         session_id=eff_sid)
                 hook_context.extend(hr.additional_context)
 
+        if agent_role and self.require_verified:
+            raise ValueError("--require-verified không hỗ trợ chế độ --agent chỉ đọc.")
         if agent_role and (self.check or attachments):
             raise ValueError("Agent riêng chỉ đọc tệp trong repo, không chạy --check hay nhận --attach.")
         folded_task = normalize_for_safety(task_text)
@@ -1300,6 +1460,10 @@ class CliAgentRunner:
         decision.trace["model_id"] = self.model_name
 
         def _persist_direct_result(result: CliRunResult) -> CliRunResult:
+            if "telemetry" in result.trace:
+                current = TelemetryLedger(self.telemetry.calls[first_call:]).to_dict()
+                result.trace["telemetry"] = current
+                result.trace["session_telemetry"] = session_totals({}, current)
             if self.session_store is not None and eff_sid:
                 self.session_store.save_checkpoint(
                     session_id=eff_sid,
@@ -1362,7 +1526,7 @@ class CliAgentRunner:
                 session_id=eff_sid, execution_source=self.execution_source))
 
         # Tier 0 Deterministic / Clarify -> direct reply
-        if not self.check and decision.tier == 0:
+        if not self.check and not self.require_verified and decision.tier == 0:
             emit_trace_log(decision.trace, channel="cli")
             self._emit_step(f"[trace] layers={decision.trace.get('layers')} (tier=0)")
             return _persist_direct_result(CliRunResult(
@@ -1379,7 +1543,7 @@ class CliAgentRunner:
             ))
 
         # Tier 1 Direct single-turn LLM (no tools)
-        if not self.check and not has_repo_or_office_action and decision.tier == 1:
+        if not self.check and not self.require_verified and not has_repo_or_office_action and decision.tier == 1:
             res = run_tier1_direct(
                 task_text,
                 attachments=attachments,
@@ -1424,7 +1588,7 @@ class CliAgentRunner:
             ))
 
         # Tier 2 Deterministic ML Engine
-        if not self.check and not has_repo_or_office_action and decision.tier == 2:
+        if not self.check and not self.require_verified and not has_repo_or_office_action and decision.tier == 2:
             res = execute_tier2_ml(
                 task_text,
                 decision=decision,
@@ -1575,6 +1739,7 @@ class CliAgentRunner:
             trace=copy.deepcopy(decision.trace),
             session_id=eff_sid,
             resumed_from=None,
+            active_user_prompt=task_text,
         )
 
     def resume(
@@ -1596,7 +1761,13 @@ class CliAgentRunner:
             raise SessionNotFoundError("Không tìm thấy phiên CLI nào để resume.")
 
         sid = rec["session_id"]
-        follow_text = (follow_up or "").strip()
+        self._pending_mentions = []
+        self._spec_examples = []
+        self._spec_reqs = []
+        self._adv = {"done": False, "kept": [], "src": None, "fails": []}
+        self._stop_hook_blocks = 0
+        raw_follow_up = (follow_up or "").strip()
+        follow_text = raw_follow_up
         if follow_text or attachments:
             att_texts = [a.extracted_text for a in attachments if a.extracted_text]
             sg = inspect_input(follow_text or "Resume", attachment_texts=att_texts, action_requested=True)
@@ -1667,6 +1838,27 @@ class CliAgentRunner:
             messages.append(msg_obj)
 
         restored_state = copy.deepcopy(rec.get("state") or {})
+        if raw_follow_up:
+            active_user_prompt = raw_follow_up
+        elif not attachments and rec.get("status") in ("paused", "running"):
+            if "active_user_prompt" in restored_state:
+                active_user_prompt = str(restored_state.get("active_user_prompt") or "")
+            else:
+                active_user_prompt = str(rec.get("goal") or "")
+        else:
+            active_user_prompt = ""
+
+        self._spec_examples = (
+            extract_examples(active_user_prompt)
+            if (r7_enabled("AO_CLI_SPEC_CONTRACT") and active_user_prompt)
+            else []
+        )
+        self._spec_reqs = (
+            extract_requirements(active_user_prompt)
+            if (r7_enabled("AO_CLI_SPEC_COVERAGE") and self.check and active_user_prompt)
+            else []
+        )
+
         loop_phases = list(restored_state.get("loop_phases") or [])
         if not loop_phases or loop_phases[-1] != "resume":
             loop_phases.append("resume")
@@ -1683,6 +1875,8 @@ class CliAgentRunner:
             initial_turns_completed=int(rec.get("turns_completed") or 0),
             initial_compactions=int(rec.get("compactions") or 0),
             initial_phases=loop_phases,
+            active_user_prompt=active_user_prompt,
+            has_explicit_follow_up=bool(raw_follow_up or attachments),
         )
 
     def _execute_agent_loop(self, **kwargs: Any) -> CliRunResult:
@@ -1705,7 +1899,18 @@ class CliAgentRunner:
         initial_turns_completed: int = 0,
         initial_compactions: int = 0,
         initial_phases: list[str] | None = None,
+        active_user_prompt: str | None = None,
+        has_explicit_follow_up: bool = False,
     ) -> CliRunResult:
+        first_call = len(self.telemetry.calls)
+        previous_usage = (trace.get("session_telemetry") or trace.get("telemetry") or {}) if resumed_from else {}
+
+        def update_usage():
+            # Every checkpoint starts from the same prior turn, including retries and interrupts.
+            current = TelemetryLedger(self.telemetry.calls[first_call:]).to_dict()
+            trace["telemetry"] = current
+            trace["session_telemetry"] = session_totals(previous_usage, current)
+
         sub_agent_runs: list[dict] = list((restored_state or {}).get("sub_agent_runs") or [])
         loop_phases: list[str] = list(initial_phases or [])
         resume_phase_start = len(loop_phases)
@@ -1721,6 +1926,11 @@ class CliAgentRunner:
             self._emit_step(f"[loop:{self.cfg.name}] phase={phase}")
 
         state = self._new_tool_state(sub_agent_runs=sub_agent_runs, restored=restored_state)
+        current_run_id = uuid.uuid4().hex
+        state.current_run_id = current_run_id
+        verification_status = "unchecked"
+        exposed_receipt: dict | None = None
+        req_fail_reason = ""
         state.loaded_memory_files.update(getattr(self, "_loaded_memory", []) or [])
         attached_rels = list(getattr(self, "_pending_mentions", []) or [])
         for rel in attached_rels:
@@ -1830,11 +2040,26 @@ class CliAgentRunner:
                     + ", ".join(f"{r}::{f}" for r, f in sorted(failed)[:6])
                     + ". Kỳ vọng trong các test này có thể sai. Đối chiếu từng assert với câu chữ NGUYÊN VĂN của đề "
                       "trước khi sửa code; nếu test sai thì sửa test cho đúng đề (không xoá/skip test), rồi chạy lại check.")
+        example_prompt = (
+            active_user_prompt
+            if active_user_prompt is not None
+            else ("" if resumed_from else goal)
+        )
+        reread: dict[tuple, int] = {}
+        question_only = (not self.check and os.environ.get("AO_CLI_QUESTION_READONLY", "1") != "0"
+                         and is_question_only(example_prompt))
+        e4_awaiting_follow_up_action = bool(resumed_from and has_explicit_follow_up)
         spec_examples: list[dict] = list(getattr(self, "_spec_examples", []) or [])   # frozen before the first edit
         gated_examples = e4_proto is not None and os.environ.get("AO_CLI_E4_EXAMPLES") == "1"
-        if gated_examples and not spec_examples:
-            spec_examples = extract_examples(goal)
-        gated_examples = gated_examples and bool(spec_examples)
+        ambiguous_examples: list[int] = []
+        example_overflow = False
+        if gated_examples and example_prompt:
+            # Keep a sentinel beyond the execution budget, even when R7 parsed a shorter prefix.
+            spec_examples = extract_examples(example_prompt, limit=E4_MAX_EXAMPLES + 1,
+                                             ambiguous=ambiguous_examples)
+            example_overflow = len(spec_examples) > E4_MAX_EXAMPLES
+            spec_examples = spec_examples[:E4_MAX_EXAMPLES]
+        gated_examples = gated_examples and bool(spec_examples or ambiguous_examples)
         example_cache = {}
         spec_reqs: list[dict] = list(getattr(self, "_spec_reqs", []) or [])
         spec_blocks = 0
@@ -1868,6 +2093,11 @@ class CliAgentRunner:
                 self._emit_step(f"[spec] runner error {type(exc).__name__}: {exc}")
                 return None
 
+        def _examples_complete(report: dict) -> bool:
+            return (not example_overflow and not ambiguous_examples and not report.get("error") and not report.get("failed")
+                    and not report.get("pending") and report.get("ran") == len(spec_examples)
+                    and report.get("passed") == len(spec_examples))
+
         if gated_examples:
             original_probe = e4_probe_fn or run_deterministic_probes
 
@@ -1884,7 +2114,7 @@ class CliAgentRunner:
                         "probe": "task_example", "clause": item["id"],
                         "detail": f"{item['call']} expected {item['expected']}, got {item['got']}"[:240],
                     } for item in failures[:4])
-                elif checks.get("passed") != len(spec_examples):
+                elif not _examples_complete(checks):
                     report.status = "incomplete"
                 return report
 
@@ -1901,6 +2131,8 @@ class CliAgentRunner:
                 return None
 
         def _checkpoint(status: str) -> None:
+            if status != "running" or (self.session_store is not None and session_id):
+                update_usage()
             if self.session_store is None or not session_id:
                 return
             self.session_store.save_checkpoint(
@@ -1913,7 +2145,12 @@ class CliAgentRunner:
                 loops_used=loops_used,
                 compactions=compactions,
                 messages=messages,
-                state=self._serialize_session_state(state, loop_phases=loop_phases, sub_agent_runs=sub_agent_runs),
+                state=self._serialize_session_state(
+                    state,
+                    loop_phases=loop_phases,
+                    sub_agent_runs=sub_agent_runs,
+                    active_user_prompt=example_prompt,
+                ),
                 trace=trace,
                 answer=final_answer,
                 limitations=final_limitations,
@@ -1926,7 +2163,12 @@ class CliAgentRunner:
                 "turns_completed": turns_completed,
                 "loops_used": loops_used,
                 "compactions": compactions,
-                "state": self._serialize_session_state(state, loop_phases=loop_phases, sub_agent_runs=sub_agent_runs),
+                "state": self._serialize_session_state(
+                    state,
+                    loop_phases=loop_phases,
+                    sub_agent_runs=sub_agent_runs,
+                    active_user_prompt=example_prompt,
+                ),
             }
             if turns_completed == 0:
                 event["goal"] = goal
@@ -1937,6 +2179,15 @@ class CliAgentRunner:
             nonlocal latest_diag, final_answer, final_limitations, final_self_review, verified_done, schema_retries
             nonlocal spec_blocks, r10_caveat_blocked
 
+            if name == "read_file":
+                rk = (str(args.get("path") or ""), args.get("offset"), args.get("limit"), args.get("end"))
+                reread[rk] = reread.get(rk, 0) + 1
+                if reread[rk] >= 3 and os.environ.get("AO_CLI_REREAD_GUARD", "1") != "0":
+                    # matrix 15/12: after compaction the model re-read README.md ~15 times instead of answering
+                    return False, json.dumps({"ok": False, "error": (
+                        f"Đã đọc `{rk[0]}` (cùng đoạn) {reread[rk] - 1} lần. Không đọc lại nữa: dùng những gì đã biết "
+                        "để tiếp tục, ghi ý chính bằng todo_write nếu sợ mất ngữ cảnh, hoặc trả lời/finish ngay.")},
+                        ensure_ascii=False), False
             if name == "read_file" and dedup_on:
                 key = _read_key(args)
                 hit = read_cache.get(key) if key else None
@@ -1960,6 +2211,12 @@ class CliAgentRunner:
             elif name in ("record_plan", "enter_plan_mode", "exit_plan_mode", "todo_write"):
                 _mark_phase("plan")
             elif name in MUTATING_TOOLS:
+                reread.clear()   # re-reading after an edit is legitimate verification
+                if question_only:
+                    return (False, json.dumps({"ok": False, "error": (
+                        "Yêu cầu hiện tại của người dùng là CÂU HỎI, không yêu cầu sửa code: không được sửa/ghi file. "
+                        "Đọc đủ để trả lời rồi gọi finish với câu trả lời trực tiếp; nếu thấy nên sửa gì thì chỉ đề xuất "
+                        "trong câu trả lời.")}, ensure_ascii=False), False)
                 if self.cfg.require_plan and state.plan_recorded is None:
                     return (
                         False,
@@ -1975,7 +2232,12 @@ class CliAgentRunner:
                     mismatch = _incorrect_integer_equation(str(args.get("summary") or ""))
                     if mismatch:
                         return False, json.dumps({"ok": False, "error": mismatch}, ensure_ascii=False), False
-                if self.cfg.require_plan and state.plan_recorded is None:
+                if not state.files_edited and claims_unmade_edit(str(args.get("summary") or "")):
+                    # matrix 15/12: a read-only run answered "Đã tạo file run.py..." although nothing was written
+                    return (False, json.dumps({"ok": False, "error": (
+                        "Câu trả lời khẳng định đã tạo/sửa file nhưng phiên này CHƯA sửa hay tạo file nào. Viết lại câu "
+                        "trả lời chỉ dựa trên những gì thực sự đã đọc/chạy.")}, ensure_ascii=False), False)
+                if self.cfg.require_plan and state.plan_recorded is None and state.files_edited:
                     return (
                         False,
                         json.dumps({"ok": False, "error": f"Chưa lập kế hoạch (`record_plan`) ở chế độ {self.cfg.name}."}, ensure_ascii=False),
@@ -2286,6 +2548,18 @@ class CliAgentRunner:
                     _mark_phase("loop")
                     loops_used += 1
                     if loops_used > max_loop_bound:
+                        # code_blind7 failure analysis: 12 of 13 E3 false rejects stopped at the loop cap although the code
+                        # was correct; in e.g. b7-tlv-packets the configured check was green after the last edit, but a later
+                        # failing check (the advisory tester's own tests) cleared last_check_passed, so the green-receipt
+                        # finalize never fired. One extra run of the CONFIGURED check here: red -> stop as before, green ->
+                        # the same validator-gated finalize (flag, default off).
+                        if (r9_enabled("AO_CLI_LOOPCAP_RECHECK") and r9_enabled("AO_CLI_FINALIZE_ON_BUDGET") and self.check
+                                and not state.plan_mode and state.files_edited and not _r9_green()
+                                and ("loopcap", _r9_ws()) not in r9_finalize_tried):
+                            r9_finalize_tried.add(("loopcap", _r9_ws()))
+                            _mark_phase("test")
+                            rk = dispatch_cli_tool(state, "run_check", {"command": self.check})
+                            self._emit_step(f"[loopcap-recheck] passed={rk.get('passed')}")
                         if (r9_enabled("AO_CLI_FINALIZE_ON_BUDGET") and _r9_green()
                                 and ("budget", _r9_ws()) not in r9_finalize_tried):
                             r9_force = "budget"   # L3: green receipt after the last edit -> finish via the validator
@@ -2306,6 +2580,7 @@ class CliAgentRunner:
                     budget_chars=self.context_budget_chars,
                     todos=state.todos,
                     files_edited=state.files_edited,
+                    active_prompt=example_prompt or None,
                 )
                 if did_compact:
                     compactions += 1
@@ -2632,6 +2907,8 @@ class CliAgentRunner:
                     if should_stop:
                         stop_now = True
                         break
+                if turn_edited or turn_checked:
+                    e4_awaiting_follow_up_action = False
                 if (not stop_now and turn_edited and not turn_checked and self.check and state.edited_since_check
                         and not state.plan_mode and self._auto_check_affordable(state)):
                     # Auto-check after an edit batch (Claude Code-style post-edit feedback): the configured check runs
@@ -2670,6 +2947,7 @@ class CliAgentRunner:
                             and isinstance(_tp_self, int) and _tp_self >= max(1, e4_proto.weak_suite_min_tests)):
                         _e4_self_verified = True
                 if (not stop_now and not verified_done and e4_proto is not None
+                        and not e4_awaiting_follow_up_action
                         and (_r9_green() or _e4_self_verified) and self._protected_ok() is None):
                     ws_now = _r9_ws()
                     if ws_now and ws_now not in e4_proto.probed_hashes:
@@ -2735,20 +3013,44 @@ class CliAgentRunner:
                         f"({info_e4.get('reason')}). Edited: {', '.join(state.files_edited[:8])}."
                     )
 
-            if verified_done and gated_examples and state.files_edited:
+            if (verified_done or example_overflow or ambiguous_examples) and gated_examples and state.files_edited:
                 checked = _spec_status() or {}
-                if checked.get("passed") != len(spec_examples) or checked.get("failed"):
+                if not _examples_complete(checked):
                     verified_done = False
-                    final_limitations = "Chưa xác minh đủ các ví dụ trong yêu cầu."
+                    final_limitations = (
+                        f"Yêu cầu vượt giới hạn {E4_MAX_EXAMPLES} ví dụ. Chưa xác minh đầy đủ."
+                        if example_overflow else "Chưa xác minh đủ các ví dụ trong yêu cầu."
+                    )
+                    if ambiguous_examples:
+                        final_limitations = ("Chưa xác minh đầy đủ. Ví dụ có biểu thức hoặc số không rõ nghĩa. "
+                                             "Hãy ghi kết quả dưới dạng giá trị Python cụ thể.")
                     final_answer = final_limitations
                     state.finish_result = {"verification_status": "partially_verified"}
             if not verified_done and self._protected_ok() is not None:
                 final_limitations = f"Tệp kiểm thử được bảo vệ đã bị thay đổi: {self._protected_ok()}"
 
+            verification_status, exposed_receipt, req_fail_reason = self._evaluate_verification(
+                state, current_run_id=current_run_id, verified_done=verified_done
+            )
+            if state.finish_result is not None and state.finish_result.get("verification_status") != verification_status:
+                state.finish_result["verification_status"] = verification_status
+            if self.require_verified and verified_done and req_fail_reason:
+                verified_done = False
+                if not final_limitations:
+                    final_limitations = req_fail_reason
+                elif req_fail_reason not in final_limitations:
+                    final_limitations = f"{final_limitations}\n{req_fail_reason}"
+                if not final_answer:
+                    final_answer = final_limitations
+
             agent_trace = record_trace_layer(
                 trace,
                 "agent",
-                status="completed" if verified_done else ("failed" if stuck_detected else "paused"),
+                status="completed" if verified_done else (
+                    "failed" if stuck_detected or self._protected_ok() is not None or (
+                        self.require_verified and bool(req_fail_reason)
+                    ) else "paused"
+                ),
                 routing_tier="agent",
                 execution_source=self.execution_source,
                 mode=self.cfg.name,
@@ -2767,14 +3069,14 @@ class CliAgentRunner:
                     "stuck_detected": stuck_detected,
                     "schema_retry": schema_retries,
                     "checks_passed": bool(verified_done and state.last_check_passed) if self.check else verified_done,
-                    "verification_status": (state.finish_result or {}).get("verification_status"),
+                    "verification_status": verification_status,
                     **({"e4": e4_proto.telemetry_dict()} if e4_proto is not None else {}),
                 },
             )
             emit_trace_log(agent_trace, channel="cli")
             self._emit_step(f"[trace] layers={agent_trace.get('layers')} phases={loop_phases}")
 
-            if not final_answer and not self.check and not state.files_edited and not stuck_detected:
+            if not final_answer and not self.check and not state.files_edited and not stuck_detected and not self.require_verified:
                 # Graceful read-only synthesis when tool turns are exhausted on an informational query
                 try:
                     self._emit_step("[loop:synthesize] Đang tổng hợp câu trả lời từ dữ liệu đã đọc...")
@@ -2811,11 +3113,16 @@ class CliAgentRunner:
             trace = agent_trace
             trace["model_id"] = self.model_name
             trace["model_effort"] = self.cfg.model_effort
-            trace["telemetry"] = self.telemetry.to_dict()
-            final_status = "completed" if verified_done else ("failed" if stuck_detected or self._protected_ok() is not None else "paused")
+            final_status = "completed" if verified_done else (
+                "failed" if stuck_detected or self._protected_ok() is not None or (
+                    self.require_verified and bool(req_fail_reason)
+                ) else "paused"
+            )
             _checkpoint(final_status)
         except KeyboardInterrupt:
             verified_done = False
+            verification_status = "verification_failed" if self._protected_ok() is not None else "unchecked"
+            exposed_receipt = None
             final_answer = "Run interrupted safely. Resume this session to continue from its latest checkpoint."
             final_limitations = "Interrupted by SIGINT; child command groups were terminated and session state was checkpointed."
             _append_transcript({
@@ -2832,11 +3139,15 @@ class CliAgentRunner:
                 execution_source=self.execution_source,
                 mode=self.cfg.name,
                 tools_invoked=state.tools_invoked,
-                detail={"model_id": self.model_name, "session_id": session_id, "interrupted": True},
+                detail={
+                    "model_id": self.model_name,
+                    "session_id": session_id,
+                    "interrupted": True,
+                    "verification_status": verification_status,
+                },
             )
             trace["model_id"] = self.model_name
             trace["model_effort"] = self.cfg.model_effort
-            trace["telemetry"] = self.telemetry.to_dict()
             _checkpoint("paused")
         finally:
             if e4_proto is not None:
@@ -2869,6 +3180,8 @@ class CliAgentRunner:
             stuck_detected=stuck_detected,
             session_id=session_id,
             resumed_from=resumed_from,
+            verification_status=verification_status,
+            verification_receipt=exposed_receipt,
         )
 
 
@@ -2919,6 +3232,7 @@ def run_with_agy_fallback(
     persist_session: bool = False,
     model_effort: str = "auto",
     sub_agent_effort: str = "auto",
+    require_verified: bool = False,
     agy_runner: Callable[[str, Path, str], tuple[int, str, str]] | None = None,
 ) -> CliRunResult:
     """Execute via `agy` CLI first, falling back to `CliAgentRunner` on quota/429 or unavailability."""
@@ -2958,12 +3272,27 @@ def run_with_agy_fallback(
     if rc == 0 and not quota_hit:
         trace = build_trace(
             layer="agent",
-            status="completed",
+            status="failed" if require_verified else "completed",
             execution_source="agy",
             routing_tier="agent",
             mode=cfg.name,
         )
         trace["model_effort"] = cfg.model_effort
+        if require_verified:
+            return CliRunResult(
+                ok=False,
+                exit_code=1,
+                mode=cfg.name,
+                tier=3,
+                blocked=False,
+                answer=stdout.strip() or "Completed via agy.",
+                trace=trace,
+                limitations="Backend agy không tạo được verification receipt cho --require-verified.",
+                execution_source="agy",
+                routing_tier="agent",
+                verification_status="unchecked",
+                verification_receipt=None,
+            )
         return CliRunResult(
             ok=True,
             exit_code=0,
@@ -2974,6 +3303,8 @@ def run_with_agy_fallback(
             trace=trace,
             execution_source="agy",
             routing_tier="agent",
+            verification_status="unchecked",
+            verification_receipt=None,
         )
 
     if trace_callback:
@@ -3001,5 +3332,6 @@ def run_with_agy_fallback(
         session_db=session_db,
         session_id=session_id,
         persist_session=persist_session,
+        require_verified=require_verified,
     )
     return runner.run(task, attachments=attachments)

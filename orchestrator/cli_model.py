@@ -295,6 +295,19 @@ class TelemetryLedger:
         }
 
 
+def session_totals(previous: dict, current: dict) -> dict:
+    """Merge additive counters only. Percentiles cannot be summed across turns."""
+    totals = {key: (previous.get(key) or 0) + (current.get(key) or 0)
+              for key in ("calls", "prompt_tokens", "completion_tokens", "cached_prompt_tokens",
+                          "latency_ms_total", "cost_usd", "errors", "retries")}
+    totals["latency_ms_total"] = round(totals["latency_ms_total"], 1)
+    totals["cost_usd"] = round(totals["cost_usd"], 6)
+    totals["counts_complete"] = bool(totals["calls"]) and all(
+        bool(part.get("counts_complete")) for part in (previous, current) if part.get("calls"))
+    totals["cache_hit_rate"] = round(totals["cached_prompt_tokens"] / totals["prompt_tokens"], 4) if totals["prompt_tokens"] else 0.
+    return totals
+
+
 def _transient(exc: Exception) -> tuple[bool, int | None]:
     if isinstance(exc, httpx.HTTPStatusError):
         code = exc.response.status_code
