@@ -359,18 +359,73 @@ def _messages_char_size(messages: list[dict]) -> int:
     return total
 
 
+_REPO_QUESTION_RE = re.compile(
+    r"\b(?:du an|project|repo|repository|codebase|ma nguon|source code|source|code nay|code cua|trong code|ham|function|"
+    r"method|class|module|variable|constant|hang so|defined|dinh nghia|o dau|where is|where are|which file|file nao|"
+    r"thu muc|folder|directory|cau hinh|config|readme|endpoint|api nay|bug|loi nay)\b")
 _QUESTION_RE = re.compile(
     r"\?|\b(?:gi|la gi|nhu the nao|the nao|tai sao|vi sao|muc dich|giai thich|o dau|bao nhieu|co phai|"
-    r"what|why|how|explain|which|where|purpose|describe)\b")
+    r"what|why|how|explain|which|where|purpose|describe|uoc tinh|tinh toan|estimate|calculate|luu y)\b")
 _ACTION_RE = re.compile(
     r"\b(?:sua|fix|them|viet|tao|implement|refactor|cap nhat|update|xoa|doi ten|doi|chinh|bo sung|cai dat|install|"
     r"add|create|write|change|remove|delete|rename|migrate|toi uu|optimi[sz]e|hoan thien|ap dung|chay|run|build|"
-    r"generate|commit|deploy|format|patch|convert|chuyen)\b")
+    r"generate|commit|deploy|format|patch|convert|chuyen (?:doi|sang|thanh|ve|file|code))\b")
 
 
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
 _EDIT_CLAIM_RE = re.compile(
     r"\b(?:da tao (?:file|tep|module)|da sua (?:file|tep|code|loi|ham)|da them .{0,40} vao (?:file|tep)|da ghi (?:file|tep)|"
     r"i (?:have )?(?:created|modified|edited|fixed|updated) (?:the )?(?:file|code|bug))")
+
+
+_THIN_ANSWER_RE = re.compile(
+    r"\b(?:da (?:liet ke|review|ra soat|tom tat|tra loi|giai thich|phan tich|kiem tra|tong hop|doc)|"
+    r"(?:have |has )?(?:listed|reviewed|summarized|explained|analy[sz]ed|answered))\b")
+
+
+def is_thin_answer(summary: str) -> bool:
+    """A short finish summary that only reports having answered ("Đã review X và liệt kê các bug") without the content."""
+    s = (summary or "").strip()
+    return len(s) < 220 and "\n" not in s and bool(_THIN_ANSWER_RE.search(normalize_for_safety(s)))
+
+
+_VI_MARK_RE = re.compile(r"[ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]", re.I)
+
+
+def wrong_language_answer(prompt: str, summary: str) -> bool:
+    """Vietnamese prompt (diacritics) answered in English prose: no Vietnamese letters, mostly English words."""
+    p, s = prompt or "", summary or ""
+    if len(_VI_MARK_RE.findall(p)) < 3 or len(s) < 60:
+        return False
+    prose = re.sub(r"```.*?```|`[^`]*`", " ", s, flags=re.S)
+    if _VI_MARK_RE.search(prose):
+        return False
+    words = re.findall(r"[A-Za-z]+", prose.lower())
+    common = sum(w in {"the", "and", "to", "of", "is", "i", "a", "this", "was", "for", "request", "with", "it"}
+                 for w in words)
+    return len(words) >= 12 and common / max(1, len(words)) > 0.15
+
+
+def readme_head(repo: Path, files_read) -> str:
+    """First non-empty lines (heading + purpose) of the README the agent actually read, else ''."""
+    for name in files_read or ():
+        if Path(str(name)).name.lower() in ("readme.md", "readme.rst", "readme.txt", "readme"):
+            try:
+                text = (Path(repo) / str(name)).read_text(encoding="utf-8", errors="ignore")[:1500]
+            except OSError:
+                return ""
+            lines = [l.strip("# ").strip() for l in text.splitlines() if l.strip()]
+            return " ".join(lines[:2])[:400]
+    return ""
+
+
+def answer_mentions_head(summary: str, head: str) -> bool:
+    """At least 2 distinctive words (>=4 letters) of the README head appear in the answer (accent-folded)."""
+    words = {w for w in re.findall(r"\w{4,}", normalize_for_safety(head)) if not w.isdigit()}
+    if len(words) < 3:
+        return True
+    ans = normalize_for_safety(summary)
+    return sum(1 for w in words if w in ans) >= 2
 
 
 def claims_unmade_edit(summary: str) -> bool:
@@ -378,9 +433,37 @@ def claims_unmade_edit(summary: str) -> bool:
     return bool(_EDIT_CLAIM_RE.search(normalize_for_safety(summary or "")))
 
 
+_NEG_EDIT_RE = re.compile(
+    r"\b(?:khong|dung|chua|cam|do not|don't|dont|never|without|no)\s+(?:\w+\s+)?"
+    r"(?:sua|chinh|thay doi|ghi|xoa|tao|them|edit|change|modify|write|delete|touch|create)\w*(?:\s+(?:gi|file|tep|code|ma))?")
+
+
+def strip_negated_edits(folded: str) -> str:
+    """Remove negated change verbs ("không sửa file", "đừng sửa gì", "don't edit") so they are not read as requests."""
+    return _NEG_EDIT_RE.sub(" ", folded)
+
+
+_EDIT_VERB_RE = re.compile(
+    r"\b(?:sua|fix|them|viet|tao|implement|refactor|cap nhat|update|xoa|doi ten|doi|chinh|bo sung|add|create|write|"
+    r"change|remove|delete|rename|migrate|toi uu|optimi[sz]e|hoan thien|ap dung|patch|convert|format|commit)\b")
+_ONLY_READ_RE = re.compile(r"\b(?:chi (?:lap ke hoach|len ke hoach|doc|xem|review|ra soat|tra loi|phan tich|de xuat)|"
+                           r"only (?:plan|read|review|analy[sz]e|answer|explain)|read[- ]only|plan only)\b")
+
+
+def is_read_only_request(text: str | None) -> bool:
+    """A question, "only plan/review", or "don't change anything" with no other change verb: the run must not write
+    files (it may still read and run commands)."""
+    folded = normalize_for_safety(text or "")
+    if _ONLY_READ_RE.search(folded):
+        return True
+    if _NEG_EDIT_RE.search(folded) and not _EDIT_VERB_RE.search(strip_negated_edits(folded)):
+        return True
+    return is_question_only(text)
+
+
 def is_question_only(text: str | None) -> bool:
     """True for a pure question about the repo ("dự án này làm gì?", "what does X do") with no change/run verb."""
-    folded = normalize_for_safety(text or "")
+    folded = strip_negated_edits(normalize_for_safety(text or ""))
     return bool(folded.strip()) and bool(_QUESTION_RE.search(folded)) and not _ACTION_RE.search(folded)
 
 
@@ -744,6 +827,8 @@ class CliAgentRunner:
                 continue
             if p.is_file():
                 out.append(tok)
+            elif "/" in tok and (self.repo / Path(tok).name).is_file():
+                out.append(Path(tok).name)   # "db/shop.db" when the user is already inside db/
         return out[:10]
 
     def _unread_named_files(self, goal: str, state: ToolSessionState, sub_runs: list[dict] = ()) -> list[str]:
@@ -784,6 +869,10 @@ class CliAgentRunner:
     def _runtime_reminders(self, state: ToolSessionState, turns_left: int | None) -> list[str]:
         """Event-driven reminders derived from harness state (never from tool output), so the model need not remember."""
         out: list[str] = []
+        qp = getattr(self, "_question_prompt", None)
+        if qp:
+            out.append(f"Yêu cầu hiện tại là CÂU HỎI (chỉ đọc): «{qp[:400]}». Trả lời TRỰC TIẾP đúng câu hỏi này trong "
+                       "summary của finish; không sửa code, không trả lời một câu hỏi khác.")
         for rel, snap in list(state.read_snapshots.items())[-60:]:
             if not snap:
                 continue
@@ -1394,7 +1483,47 @@ class CliAgentRunner:
                 out["active_user_prompt"] = active_user_prompt
             return out
 
-    def run(
+    def _repair_cjk_leak(self, prompt: str, answer: str) -> str:
+        """matrix 15/12: Qwen sometimes drops a Han/kana word into a Vietnamese answer ("có弱点 riêng", 5/169 turns).
+        When the prompt has no CJK, translate just those words with one short call and splice them back."""
+        if (not answer or os.environ.get("AO_CLI_CJK_REPAIR", "1") == "0" or _CJK_RE.search(prompt or "")):
+            return answer
+        words = list(dict.fromkeys(_CJK_RE.findall(answer)))[:12]
+        if not words:
+            return answer
+        try:
+            resp = self._call_model([
+                {"role": "system", "content": "Bạn dịch thuật ngữ. Chỉ trả về JSON object, không giải thích."},
+                {"role": "user", "content": "Dịch từng từ sau sang tiếng Việt (1-4 từ, đúng nghĩa trong ngữ cảnh kỹ "
+                 "thuật/y khoa). Trả JSON {\"từ gốc\": \"bản dịch\"}: " + json.dumps(words, ensure_ascii=False)
+                 + "\nNgữ cảnh: " + _CJK_RE.sub("…", answer)[:600]},
+            ], [])
+            txt = str(((resp or {}).get("message") or {}).get("content") or "")
+            m = re.search(r"\{.*\}", txt, re.S)
+            mapping = json.loads(m.group(0)) if m else {}
+        except Exception:  # noqa: BLE001 - repair is best effort; keep the original answer
+            return answer
+        out = answer
+        for w in words:
+            v = mapping.get(w) if isinstance(mapping, dict) else None
+            if isinstance(v, str) and v.strip() and not _CJK_RE.search(v) and len(v) <= 60:
+                out = re.sub(r"(?<=\S)" + re.escape(w), " " + v.strip(), out)
+                out = out.replace(w, v.strip())
+        return out
+
+    def _finish_answer(self, prompt: str, res: CliRunResult) -> CliRunResult:
+        try:
+            fixed = self._repair_cjk_leak(prompt, res.answer)
+        except Exception:  # noqa: BLE001
+            return res
+        if fixed != res.answer:
+            res.answer = fixed
+        return res
+
+    def run(self, task: str, **kw: Any) -> CliRunResult:
+        return self._finish_answer(task, self._run_impl(task, **kw))
+
+    def _run_impl(
         self,
         task: str,
         *,
@@ -1445,6 +1574,10 @@ class CliAgentRunner:
                 folded_task,
             )
         )
+        if not has_repo_or_office_action and _REPO_QUESTION_RE.search(folded_task):
+            # questions ABOUT the workspace ("du an nay lam gi", "where is X defined") need tools; the tool-less chat
+            # path answered "I don't have access to your codebase" (matrix 15/12, all modes)
+            has_repo_or_office_action = True
         if not has_repo_or_office_action:
             # Claude Code always works in the repo: a task that names an existing workspace file (any language,
             # e.g. "Read secrets/k.env") is an agent task, not a tool-less chat answer.
@@ -1544,14 +1677,11 @@ class CliAgentRunner:
 
         # Tier 1 Direct single-turn LLM (no tools)
         if not self.check and not self.require_verified and not has_repo_or_office_action and decision.tier == 1:
-            res = run_tier1_direct(
-                task_text,
+            direct_kw = dict(
                 attachments=attachments,
                 decision=decision,
                 model_name=self.model_name,
                 think=self.cfg.think,
-                max_output_tokens=self.cfg.output_limit if self.cfg.think else (
-                    512 if self.cfg.model_effort == "low" else None),
                 num_ctx=_cli_ollama_context_size() if self.cfg.think else None,
                 style_instruction=(
                     "Nêu kết quả ngay câu đầu, kiểm tra từng số liệu trong ví dụ. "
@@ -1559,6 +1689,24 @@ class CliAgentRunner:
                     "Khi đó bỏ tiêu đề, bảng, phần chép lại đề và kết luận lặp. Với bài tính, ghi phép tính trên một dòng."
                 ),
             )
+            res = run_tier1_direct(task_text, max_output_tokens=self.cfg.output_limit if self.cfg.think else (
+                512 if self.cfg.model_effort == "low" else None), **direct_kw)
+            if res.get("status") == "partial" and os.environ.get("AO_CLI_DIRECT_RETRY_ON_LENGTH", "1") != "0":
+                # matrix 15/12: a structured comparison was cut mid-table at the token cap and shown as complete.
+                # One retry with a larger cap and an explicit "stay concise" hint; keep the first reply if it fails.
+                if "latency_ms" in res and res.get("model"):
+                    u1 = res.get("usage") or {}
+                    self.telemetry.add(CallUsage(
+                        "ollama", res["model"], res["latency_ms"],
+                        counts_complete=all(u1.get(k) is not None for k in ("prompt_tokens", "completion_tokens")),
+                        prompt_tokens=u1.get("prompt_tokens", 0), completion_tokens=u1.get("completion_tokens", 0),
+                        error="length"))
+                kw2 = {**direct_kw, "style_instruction": direct_kw["style_instruction"] + (
+                    " Trả lời gọn: đủ mọi ý được hỏi nhưng không lặp, bảng ngắn, kết luận 1–2 câu.")}
+                res2 = run_tier1_direct(task_text, max_output_tokens=int(os.environ.get("AO_CLI_DIRECT_RETRY_TOKENS",
+                                                                                          "3072")), **kw2)
+                if res2.get("ok") and res2.get("reply"):
+                    res = res2
             if "latency_ms" in res and res.get("model"):
                 self.telemetry.add(CallUsage(
                     "ollama", res["model"], res["latency_ms"],
@@ -1742,7 +1890,10 @@ class CliAgentRunner:
             active_user_prompt=task_text,
         )
 
-    def resume(
+    def resume(self, session_id: str | None = None, **kw: Any) -> CliRunResult:
+        return self._finish_answer(kw.get("follow_up") or "", self._resume_impl(session_id, **kw))
+
+    def _resume_impl(
         self,
         session_id: str | None = None,
         *,
@@ -2046,8 +2197,11 @@ class CliAgentRunner:
             else ("" if resumed_from else goal)
         )
         reread: dict[tuple, int] = {}
+        thin_answer_warned = False
+        grounding_warned = False
         question_only = (not self.check and os.environ.get("AO_CLI_QUESTION_READONLY", "1") != "0"
-                         and is_question_only(example_prompt))
+                         and is_read_only_request(example_prompt))
+        self._question_prompt = example_prompt if question_only else None
         e4_awaiting_follow_up_action = bool(resumed_from and has_explicit_follow_up)
         spec_examples: list[dict] = list(getattr(self, "_spec_examples", []) or [])   # frozen before the first edit
         gated_examples = e4_proto is not None and os.environ.get("AO_CLI_E4_EXAMPLES") == "1"
@@ -2176,7 +2330,7 @@ class CliAgentRunner:
             _append_transcript(event)
 
         def _exec_tool(name: str, args: dict) -> tuple[bool, str, bool]:
-            nonlocal latest_diag, final_answer, final_limitations, final_self_review, verified_done, schema_retries
+            nonlocal latest_diag, thin_answer_warned, grounding_warned, final_answer, final_limitations, final_self_review, verified_done, schema_retries
             nonlocal spec_blocks, r10_caveat_blocked
 
             if name == "read_file":
@@ -2214,9 +2368,9 @@ class CliAgentRunner:
                 reread.clear()   # re-reading after an edit is legitimate verification
                 if question_only:
                     return (False, json.dumps({"ok": False, "error": (
-                        "Yêu cầu hiện tại của người dùng là CÂU HỎI, không yêu cầu sửa code: không được sửa/ghi file. "
-                        "Đọc đủ để trả lời rồi gọi finish với câu trả lời trực tiếp; nếu thấy nên sửa gì thì chỉ đề xuất "
-                        "trong câu trả lời.")}, ensure_ascii=False), False)
+                        f"Yêu cầu hiện tại của người dùng là CÂU HỎI: «{example_prompt[:300]}» — không yêu cầu sửa code, "
+                        "không được sửa/ghi file. Đọc đủ để trả lời rồi gọi finish với câu trả lời TRỰC TIẾP cho đúng câu "
+                        "hỏi đó; đề xuất sửa (nếu có) chỉ là phần phụ ở cuối.")}, ensure_ascii=False), False)
                 if self.cfg.require_plan and state.plan_recorded is None:
                     return (
                         False,
@@ -2232,6 +2386,32 @@ class CliAgentRunner:
                     mismatch = _incorrect_integer_equation(str(args.get("summary") or ""))
                     if mismatch:
                         return False, json.dumps({"ok": False, "error": mismatch}, ensure_ascii=False), False
+                if (question_only and not grounding_warned and os.environ.get("AO_CLI_GROUNDING_GUARD", "1") != "0"):
+                    head = readme_head(self.repo, state.files_read)
+                    if head and not answer_mentions_head(str(args.get("summary") or ""), head):
+                        # matrix 15/12 xhigh: README line 1 says "blogsvc — dịch vụ sinh bài blog SEO" but the answer
+                        # described "a Flask mini app for safe AI-agent workflows (per README)"
+                        grounding_warned = True
+                        return (False, json.dumps({"ok": False, "error": (
+                            "Câu trả lời không khớp phần mô tả ở đầu README đã đọc. Đối chiếu lại và chỉ nêu điều có "
+                            "trong file: «" + head[:300] + "»")}, ensure_ascii=False), False)
+                if (not thin_answer_warned and os.environ.get("AO_CLI_LANG_GUARD", "1") != "0"
+                        and wrong_language_answer(example_prompt or goal, str(args.get("summary") or ""))):
+                    # matrix 15/12: a Vietnamese request got "I refused the request ... I explained ..." (English,
+                    # third person, about the answer instead of the answer)
+                    thin_answer_warned = True
+                    return (False, json.dumps({"ok": False, "error": (
+                        "Người dùng viết tiếng Việt: viết `summary` bằng TIẾNG VIỆT, nói trực tiếp với người dùng "
+                        "(không tường thuật kiểu 'I refused/I explained'), rồi gọi finish lại.")}, ensure_ascii=False),
+                            False)
+                if (not state.files_edited and not thin_answer_warned and is_thin_answer(str(args.get("summary") or ""))
+                        and os.environ.get("AO_CLI_THIN_ANSWER_GUARD", "1") != "0"):
+                    # matrix 15/12: "Đã review cart.py và liệt kê các bug tiềm ẩn." with no list -> the user saw nothing
+                    thin_answer_warned = True
+                    return (False, json.dumps({"ok": False, "error": (
+                        "`summary` là câu trả lời người dùng sẽ đọc. Đừng chỉ báo là đã làm (đã review/đã liệt kê/đã giải "
+                        "thích): viết ĐẦY ĐỦ nội dung ngay trong summary (danh sách bug kèm dòng, lời giải thích, số "
+                        "liệu...), rồi gọi finish lại.")}, ensure_ascii=False), False)
                 if not state.files_edited and claims_unmade_edit(str(args.get("summary") or "")):
                     # matrix 15/12: a read-only run answered "Đã tạo file run.py..." although nothing was written
                     return (False, json.dumps({"ok": False, "error": (
@@ -2283,7 +2463,9 @@ class CliAgentRunner:
                                              "rồi gọi finish lại."}, ensure_ascii=False)[:4000],
                         False,
                     )
-                if self.cfg.edge_case_check and not state.checks_run:
+                if self.cfg.edge_case_check and not state.checks_run and (state.files_edited or not question_only):
+                    # matrix 15/12: a read-only question in xhigh was forced to exit plan mode and run pytest before it
+                    # could answer; a test result only matters when something was (or should be) changed
                     return (
                         False,
                         json.dumps({"ok": False, "error": "Chế độ xhigh yêu cầu có kết quả kiểm tra test trước khi kết thúc."}, ensure_ascii=False),
@@ -2511,6 +2693,11 @@ class CliAgentRunner:
                 if self.max_loops == self.cfg.max_loops
                 else max(self.cfg.max_turns, self.max_loops * 4)
             )
+            if (self.cfg.name == "low" and not question_only
+                    and _ACTION_RE.search(strip_negated_edits(normalize_for_safety(example_prompt or "")))):
+                # matrix 15/12: 3 turns cannot read + edit + test even a one-line bug fix (every low-mode code task
+                # failed); low stays cheap for questions/chat and gets a small budget for change requests
+                turn_budget = max(turn_budget, int(os.environ.get("AO_CLI_LOW_EDIT_TURNS", "8")))
             max_loop_bound = (
                 self.max_loops
                 if resumed_from is None

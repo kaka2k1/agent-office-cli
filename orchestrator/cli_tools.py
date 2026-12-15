@@ -845,7 +845,9 @@ def _safe_repo_path(repo: Path, rel_path: str) -> Path:
         except ValueError:
             raise ValueError(f"Absolute path outside the repository is not allowed: {rel_path}") from None
         if not p.parts:
-            raise ValueError(f"Path is the repository root, not a file: {rel_path}")
+            # the repo root itself (models often pass the absolute workspace path to ls/glob/grep): treat as "."; file
+            # tools then fail on "is a directory" instead of every directory listing failing (matrix 15/12, mode low)
+            p = Path(".")
     cur = repo
     for part in p.parts:
         if part in ("", "."):
@@ -2798,6 +2800,12 @@ def _tool_bash(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
             "stdout": stdout_text or "",
             "stderr": stderr_text or "",
             "diagnostics": {"exit_code": 124, "summary": f"Timeout after {timeout}s"},
+            # matrix 15/12: a non-reentrant Lock taken twice (reserve() -> available()) hung the suite; the model only
+            # saw "Timeout" and burned its loops. Point at the usual causes and at how to find the hanging test.
+            "hint": ("Lệnh bị treo tới hết thời gian. Nguyên nhân hay gặp: deadlock (threading.Lock không reentrant bị "
+                     "lấy lồng nhau, ví dụ method đang giữ lock gọi method khác cũng lấy lock), vòng lặp vô hạn, chờ "
+                     "input/stdin, hoặc chờ mạng. Khoanh vùng: chạy từng test với giới hạn thời gian, ví dụ "
+                     "`timeout 20 python -m pytest -x -q -k <tên_test>`; dòng cuối của stdout cho biết test đang chạy."),
         }
     except KeyboardInterrupt:
         _stop_child_group()
