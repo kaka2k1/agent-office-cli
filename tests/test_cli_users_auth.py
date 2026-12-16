@@ -487,3 +487,36 @@ def test_account_feedback_filters_match_export(tmp_path):
     assert data["feedback"][0]["note"] == "new"
     assert json.loads(store.export_feedback_jsonl(**filters)) == data["feedback"][0]
     assert store.usage_summary()["accounts"] == ["alice", "bob"]
+
+
+def test_ctx_trim_counts_tool_call_arguments():
+    """matrix r3 16/12: a write_file call with a whole file in its arguments was not counted by the trimmer, so the
+    same 16407-token request was sent twice and the run crashed with a 400."""
+    import httpx as _httpx
+    from orchestrator.cli_model import ModelAdapter
+
+    class _Cfg:
+        temperature = 0.0
+        think = False
+    sizes: list[int] = []
+
+    def transport(url, payload, headers):
+        n = len(json.dumps(payload.get("messages") or [], ensure_ascii=False)) // 3
+        sizes.append(n)
+        if n > 16384:
+            req = _httpx.Request("POST", url)
+            resp = _httpx.Response(400, request=req, text=json.dumps({"error": {"code": 400, "message":
+                f"request ({n} tokens) exceeds the available context size (16384 tokens), try increasing it"}}))
+            raise _httpx.HTTPStatusError("400", request=req, response=resp)
+        return {"message": {"role": "assistant", "content": "ok"}, "done_reason": "stop"}
+
+    big = "def f():\n    return 1\n" * 4000          # ~88k chars inside tool-call arguments
+    msgs = [{"role": "system", "content": "S" * 2000}, {"role": "user", "content": "Viết survey.py"},
+            {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "write_file",
+             "arguments": {"path": "survey.py", "content": big}}}]},
+            {"role": "tool", "name": "write_file", "content": "ok"},
+            {"role": "user", "content": "Chạy test"}]
+    adapter = ModelAdapter("qwen4-unsloth:35b-a3b-iq4xs", transport=transport, retries=0, sleep=lambda _: None)
+    out = adapter(msgs, [], _Cfg())
+    assert out["message"]["content"] == "ok"
+    assert sizes[-1] <= 16384 and len(sizes) <= 3

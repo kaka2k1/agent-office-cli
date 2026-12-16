@@ -108,6 +108,43 @@ def _extract_ctx_limit(exc: Exception) -> int | None:
     return None
 
 
+_REQ_TOKENS_RE = re.compile(r"request\s*\((\d{3,7})\s*tokens\)", re.I)
+
+
+def _extract_request_tokens(exc: Exception) -> int | None:
+    """Tokens the server says the rejected request had ("request (16407 tokens) exceeds ..."), if it says so."""
+    try:
+        m = _REQ_TOKENS_RE.search(exc.response.text or "")  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001
+        return None
+    return int(m.group(1)) if m else None
+
+
+def _msg_chars(m: dict) -> int:
+    """Size of a message as sent: content PLUS tool-call arguments (a write_file call carries the whole file)."""
+    n = len(str(m.get("content") or ""))
+    if m.get("tool_calls"):
+        n += len(json.dumps(m["tool_calls"], ensure_ascii=False))
+    return n
+
+
+def _shrink_tool_calls(m: dict, max_chars: int) -> None:
+    """Cut long string arguments of an assistant message's tool calls (keeps the call itself valid)."""
+    calls = []
+    for tc in m.get("tool_calls") or []:
+        tc = json.loads(json.dumps(tc, ensure_ascii=False))
+        args = (tc.get("function") or {}).get("arguments")
+        if isinstance(args, dict):
+            for k, v in list(args.items()):
+                if isinstance(v, str) and len(v) > max_chars:
+                    args[k] = v[:max_chars] + "\n...[rút gọn]..."
+        elif isinstance(args, str) and len(args) > max_chars:
+            tc["function"]["arguments"] = args[:max_chars] + "...[rút gọn]..."
+        calls.append(tc)
+    if calls:
+        m["tool_calls"] = calls
+
+
 def _trim_messages_for_ctx(messages: list[dict], avail_tokens: int, num_predict: int, tools: list[dict]) -> list[dict]:
     """Deterministically trim messages to fit inside ``avail_tokens`` (preserving system head + latest user turn)."""
     tool_tokens = estimate_tokens(json.dumps(tools or [], ensure_ascii=False))
@@ -141,12 +178,15 @@ def _trim_messages_for_ctx(messages: list[dict], avail_tokens: int, num_predict:
     used_other = 0
     for m in reversed(other):
         c = str(m.get("content") or "")
-        if used_other + len(c) <= rem_budget:
+        size = _msg_chars(m)   # matrix r3 16/12: counting content only missed write_file arguments -> same 16407-token
+        if used_other + size <= rem_budget:   # request sent twice, then a hard 400
             kept_rev.append(m)
-            used_other += len(c)
+            used_other += size
         elif not kept_rev:
-            # Always keep the latest user message, trimmed if needed
-            m["content"] = c[: max(600, rem_budget - 80)] + "\n...[rút gọn]..."
+            # Always keep the latest message, trimmed if needed
+            if len(c) > rem_budget // 2:
+                m["content"] = c[: max(600, rem_budget // 2 - 80)] + "\n...[rút gọn]..."
+            _shrink_tool_calls(m, max(400, rem_budget // 4))
             kept_rev.append(m)
             break
         else:
@@ -443,7 +483,7 @@ class ModelAdapter:
                 cur_messages = _trim_messages_for_ctx(cur_messages, proactive_ctx, self.num_predict, tools)
         url, payload, headers = self._request(cur_messages, tools, cfg)
         attempts = 0
-        ctx_trimmed = False
+        ctx_trims = 0
         t0 = time.monotonic()
         while True:
             attempts += 1
@@ -451,10 +491,16 @@ class ModelAdapter:
                 raw = self.transport(url, payload, headers)
                 break
             except Exception as exc:  # noqa: BLE001 - classified below
-                ctx_limit = _extract_ctx_limit(exc) if not ctx_trimmed else None
+                ctx_limit = _extract_ctx_limit(exc) if ctx_trims < 3 else None
                 if ctx_limit is not None:
-                    ctx_trimmed = True
-                    cur_messages = _trim_messages_for_ctx(cur_messages, ctx_limit, self.num_predict, tools)
+                    ctx_trims += 1
+                    avail = ctx_limit
+                    sent = _extract_request_tokens(exc)
+                    if ctx_trims > 1 or sent:
+                        # the char->token estimate was too optimistic: scale by what the server actually counted
+                        ratio = (ctx_limit / sent) if sent else 1.0
+                        avail = max(2048, int(ctx_limit * min(1.0, ratio) * (0.85 ** ctx_trims)))
+                    cur_messages = _trim_messages_for_ctx(cur_messages, avail, self.num_predict, tools)
                     url, payload, headers = self._request(cur_messages, tools, cfg)
                     continue
                 transient, status = _transient(exc)
