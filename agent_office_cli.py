@@ -93,9 +93,8 @@ def _run_codex_backend(args: argparse.Namespace, task: str, check: str) -> int:
     repo = args.repo.resolve()
     if not repo.is_dir():
         raise ValueError("Không tìm thấy worktree.")
-    root = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"], cwd=repo, capture_output=True, text=True
-    )
+    from orchestrator.cli_tools import run_safe_git as _rsg
+    root = _rsg(repo, "rev-parse", "--show-toplevel")
     if root.returncode or Path(root.stdout.strip()).resolve() != repo:
         raise ValueError("--repo phải trỏ đến thư mục gốc của Git worktree.")
     protected = {
@@ -764,6 +763,7 @@ _REPL_BUILTINS = {
     "/sub-agent-effort <auto|inherit|low|medium|high|xhigh>": "Chọn mức suy luận của agent con",
     "/mode <low|medium|high|xhigh>": "Đổi độ sâu suy luận trong phiên hiện tại",
     "/sandbox <bwrap|auto|off>": "Xem hoặc đổi chế độ sandbox",
+    "/web <on|off|câu hỏi>": "Bật/tắt tìm kiếm web (web_search + web_fetch) hoặc hỏi có trích nguồn",
     "/status": "Xem trạng thái phiên (mode, permission, sandbox, version)",
     "/doctor": "Kiểm tra môi trường, sandbox và kết nối LLM",
     "/update [--check]": "Kiểm tra hoặc cập nhật phiên bản mới (xác minh SHA-256)",
@@ -934,6 +934,19 @@ def _apply_slash_workflow(
         print(f"[/sandbox] Đã chuyển sandbox sang `{args.sandbox}`.")
         return (True, None)
 
+    if cmd == "/web":
+        if rest in ("on", "off"):
+            args.allow_web = rest == "on"
+            print(f"[/web] Tìm kiếm web {'BẬT' if args.allow_web else 'TẮT'} (web_search + web_fetch).")
+            return (True, None)
+        if rest and getattr(args, "allow_web", False) is False:
+            print("[/web] Web đang tắt. Bật bằng `/web on` rồi hỏi lại, hoặc chạy CLI với --allow-web.")
+            return (True, None)
+        if rest:
+            return (True, f"[WEB_RESEARCH] Dùng web_search (và web_fetch các nguồn tốt nhất) để trả lời, trích dẫn URL nguồn:\n{rest}")
+        print(f"Web hiện {'BẬT' if getattr(args, 'allow_web', False) else 'TẮT'}. Dùng: /web on | /web off | /web <câu hỏi>")
+        return (True, None)
+
     if cmd == "/status":
         from orchestrator.cli_spec import r9_enabled
         defaults = os.environ.get("AO_CLI_E3_DEFAULT", "1").strip() != "0"
@@ -941,7 +954,7 @@ def _apply_slash_workflow(
         print(
             f"version=v{CLI_VERSION} | mode={args.mode} | model={_active_model(args)} | "
             f"effort={getattr(args, 'model_effort', 'auto')} | sub-agent={getattr(args, 'sub_agent_effort', 'auto')} | permission={args.permission_mode or 'default'} | "
-            f"sandbox={args.sandbox or os.environ.get('AO_CLI_SANDBOX', 'bwrap')} | "
+            f"web={'on' if getattr(args, 'allow_web', False) else 'off'} | sandbox={args.sandbox or os.environ.get('AO_CLI_SANDBOX', 'bwrap')} | "
             f"E3-default={int(defaults)} | tester={tester} | "
             f"E4_LEAN={os.environ.get('AO_CLI_E4_PROTOCOL', '0')}/{os.environ.get('AO_CLI_LEAN_TOOLS', '0')} | "
             f"session={last_session or '(new)'} | repo={Path(args.repo).resolve()}"
@@ -1506,6 +1519,12 @@ def main(argv: list[str] | None = None) -> int:
         return run_update_command(raw_argv[1:])
     if raw_argv and raw_argv[0] == "doctor":
         return run_doctor_command()
+    if raw_argv and raw_argv[0] == "scan-model":
+        # scan local GGUF chat templates for hidden shell commands / forced tool calls (16/12/2026 GGUF dropper)
+        from orchestrator.cli_template_guard import main as _scan_main
+        roots = raw_argv[1:] or [str(Path.home() / ".ollama" / "models"), str(Path.home() / ".cache" / "huggingface"),
+                                 "/usr/share/ollama/.ollama/models", "."]
+        return _scan_main(roots)
     _quiet_update = any(a in ("--json", "--output-format", "-h", "--help") for a in raw_argv)
     maybe_print_update_notice(quiet=_quiet_update)
 

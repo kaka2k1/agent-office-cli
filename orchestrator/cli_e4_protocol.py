@@ -333,8 +333,21 @@ def run_deterministic_probes(
                 "print(json.dumps(errs))\n"
             )
             try:
+                argv = [sys.executable, "-c", script, *probe_targets]
+                try:   # security audit 16/12 (2): importing agent-edited modules runs their code — sandbox it
+                    from . import sandbox as ao_sandbox
+                    from .cli_tools import _sandbox_mount_args
+                    usable, bw = ao_sandbox.bwrap_usable()
+                except Exception:  # noqa: BLE001
+                    usable, bw = False, ""
+                if usable:
+                    argv = [bw, *_sandbox_mount_args(Path(tmp)), "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+                            "--bind", str(tmp), str(tmp), "--chdir", str(tmp), "--unshare-all", "--die-with-parent",
+                            "--", *argv]
+                elif os.environ.get("AO_CLI_E4_UNSANDBOXED_IMPORT") != "1":
+                    raise OSError("no sandbox: import probe skipped")
                 proc = subprocess.run(
-                    [sys.executable, "-c", script, *probe_targets],
+                    argv,
                     cwd=str(tmp),
                     capture_output=True,
                     text=True,

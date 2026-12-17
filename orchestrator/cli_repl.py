@@ -163,11 +163,11 @@ def confirm_restore(repo, target):
     if not sys.stdin.isatty():
         print("[/undo] Cần xác nhận trong terminal tương tác.")
         return
-    git = ["git", "--no-pager", "--literal-pathspecs"]
+    from .cli_tools import run_safe_git
+    git = ("--no-pager", "--literal-pathspecs")
     try:
-        diff = subprocess.run(
-            [*git, "diff", "--no-ext-diff", "--no-textconv", "--relative", "--name-only", "-z",
-             "--diff-filter=MTD", "--", "."], cwd=repo, capture_output=True, timeout=10)
+        diff = run_safe_git(repo, *git, "diff", "--no-ext-diff", "--no-textconv", "--relative", "--name-only", "-z",
+                            "--diff-filter=MTD", "--", ".", timeout=10, text=False)
         if diff.returncode:
             print(clean(os.fsdecode(diff.stderr)))
             return
@@ -183,7 +183,7 @@ def confirm_restore(repo, target):
         if input("Bỏ thay đổi chưa stage của các tệp này? [y/N] ").strip().lower() not in {"y", "yes"}:
             print("[/undo] Đã hủy.")
             return
-        result = subprocess.run([*git, "restore", "--worktree", "--", *paths], cwd=repo, capture_output=True)
+        result = run_safe_git(repo, *git, "restore", "--worktree", "--", *paths, write=True, timeout=60, text=False)
         print("[/undo] Đã khôi phục." if not result.returncode else clean(os.fsdecode(result.stderr)))
     except (KeyboardInterrupt, EOFError):
         print("[/undo] Đã hủy.")
@@ -195,11 +195,11 @@ def changed_paths(repo):
     """Only name tracked changes below this workspace. Contents still go through agent read hooks."""
     names = {}
     for cached in (False, True):
-        cmd = ["git", "--no-pager", "diff", "--name-only", "-z", "--relative", "--no-ext-diff",
-               "--no-textconv", "--diff-filter=ACMRT"]
+        from .cli_tools import run_safe_git
+        cmd = ["--no-pager", "diff", "--name-only", "-z", "--relative", "--no-ext-diff",
+               "--no-textconv", "--diff-filter=ACMRT", "--ignore-submodules=all"]
         try:
-            result = subprocess.run([*cmd, *(["--cached"] if cached else []), "--", "."],
-                                    cwd=repo, capture_output=True, timeout=5)
+            result = run_safe_git(repo, *cmd, *(["--cached"] if cached else []), "--", ".", timeout=5, text=False)
         except (OSError, subprocess.TimeoutExpired):
             break
         if result.returncode:
@@ -215,11 +215,11 @@ def changed_paths(repo):
 
 def show_diff(repo):
     for cached in (False, True):
-        cmd = ["git", "--no-pager", "diff", "--no-ext-diff", "--no-textconv", "--no-color"]
+        from .cli_tools import run_safe_git
+        cmd = ["--no-pager", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=all"]
         if cached:
             cmd.append("--cached")
-        result = subprocess.run([*cmd, "--", "."], cwd=repo, capture_output=True, text=True,
-                                errors="replace", timeout=10)
+        result = run_safe_git(repo, *cmd, "--", ".", timeout=10)
         if result.returncode:
             print(clean(result.stderr)[:200])
             return

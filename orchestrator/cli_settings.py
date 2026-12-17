@@ -102,7 +102,42 @@ def project_config_hash(repo: Path) -> str:
             h.update(p.read_bytes() if p.is_file() else b"<absent>")
         except OSError:
             h.update(b"<unreadable>")
+    # security audit 16/12 (2): trust must also cover the repo files those configs *execute* (an MCP server script or
+    # hook script edited by the sandboxed agent after `trust` ran on the host unsandboxed). Every token in the configs
+    # that names an existing file inside the repo is hashed too.
+    for rel in _referenced_repo_files(Path(repo)):
+        h.update(b"\0ref:" + rel.encode())
+        try:
+            h.update((Path(repo) / rel).read_bytes())
+        except OSError:
+            h.update(b"<unreadable>")
     return h.hexdigest()
+
+
+def _referenced_repo_files(repo: Path, limit: int = 64) -> list[str]:
+    root = repo.resolve()
+    found: set[str] = set()
+    for rel in PROJECT_CONFIG_FILES:
+        p = repo / rel
+        if not p.is_file():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for tok in re.findall(r"[\w.$/{}~-]*[\w-]\.(?:py|js|mjs|cjs|ts|sh|bash|rb|pl|php|exe|bin|jar)\b|"
+                              r"(?:\./|\$\{?CLAUDE_PROJECT_DIR\}?/)[\w./-]+", text):
+            tok = re.sub(r"^\$\{?CLAUDE_PROJECT_DIR\}?/", "", tok)
+            cand = (repo / tok).resolve() if not tok.startswith("/") else Path(tok).resolve()
+            try:
+                relp = cand.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if cand.is_file():
+                found.add(relp)
+            if len(found) >= limit:
+                break
+    return sorted(found)
 
 
 def has_project_config(repo: Path) -> bool:
@@ -246,7 +281,14 @@ def _glob_match(rel: str, pattern: str) -> bool:
     return not anchored and "/" not in pat and bool(_glob_regex(pat).match(rel.rsplit("/", 1)[-1]))
 
 
-def rule_matches(rule: str, tool: str, args: dict[str, Any], repo: Path) -> bool:
+_SHELL_META_RE = re.compile(r"&&|\|\||[;|&\n`]|\$\(|<\(|>\(")
+
+
+def _bash_segments(cmd: str) -> list[str]:
+    return [seg.strip() for seg in re.split(r"&&|\|\||[;|&\n]", cmd) if seg.strip()]
+
+
+def rule_matches(rule: str, tool: str, args: dict[str, Any], repo: Path, *, kind: str = "allow") -> bool:
     m = _RULE_RE.match(rule or "")
     if not m:
         return False
@@ -264,10 +306,19 @@ def rule_matches(rule: str, tool: str, args: dict[str, Any], repo: Path) -> bool
     spec = spec.strip()
     if cc == "Bash":
         cmd = str(args.get("command") or "").strip()
-        if spec.endswith(":*"):
-            prefix = spec[:-2].strip()
-            return cmd == prefix or cmd.startswith(prefix + " ")
-        return cmd == spec
+
+        def _one(c: str) -> bool:
+            if spec.endswith(":*"):
+                prefix = spec[:-2].strip()
+                return c == prefix or c.startswith(prefix + " ")
+            return c == spec
+
+        if kind == "allow":
+            # security audit 16/12 (2): `Bash(npm test:*)` matched `npm test && git push -f`; an allow rule now
+            # never covers compound commands, substitutions or backticks
+            return not _SHELL_META_RE.search(cmd) and _one(cmd)
+        # deny/ask: any segment matching is enough (`Bash(rm:*)` must catch `ls && rm -rf x`)
+        return _one(cmd) or any(_one(seg) for seg in _bash_segments(cmd))
     if cc in _FILE_TOOLS:
         raw = str(args.get("path") or args.get("file_path") or ".")
         return _glob_match(_rel_path(repo, raw), spec)
@@ -291,10 +342,10 @@ def evaluate_permission(settings: CliSettings, mode: str, tool: str, args: dict[
                         repo: Path) -> PermissionDecision:
     """deny > ask > allow; then the permission mode. `default` = fall through to the harness's own gates."""
     for rule in settings.deny:
-        if rule_matches(rule, tool, args, repo):
+        if rule_matches(rule, tool, args, repo, kind="deny"):
             return PermissionDecision("deny", rule, f"Bị chặn bởi permission rule deny `{rule}`.")
     for rule in settings.ask:
-        if rule_matches(rule, tool, args, repo):
+        if rule_matches(rule, tool, args, repo, kind="ask"):
             return PermissionDecision("ask", rule, f"Cần xác nhận theo rule ask `{rule}`.")
     for rule in settings.allow:
         if rule_matches(rule, tool, args, repo):

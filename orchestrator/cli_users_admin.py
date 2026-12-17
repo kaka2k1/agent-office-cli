@@ -1101,16 +1101,62 @@ init();
 """
 
 
+_FAILS: dict[str, list[float]] = {}
+_FAIL_WINDOW_S = 600
+_FAIL_MAX_PER_USER = 5      # per (ip, username) in the window
+_FAIL_MAX_PER_IP = 20       # per ip in the window (spraying many usernames)
+
+
+def _client_ip(request: Request) -> str:
+    """Real client IP: behind cloudflared/nginx on loopback, trust CF-Connecting-IP / X-Forwarded-For only then."""
+    peer = request.client.host if request.client else ""
+    if peer in ("127.0.0.1", "::1", ""):
+        fwd = (request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for", "").split(",")[0]).strip()
+        if fwd:
+            return fwd[:64]
+    return peer
+
+
+def _throttled(keys: list[str], limits: list[int]) -> int:
+    """Seconds to wait if any key exceeded its failure limit in the window, else 0."""
+    now = time.time()
+    wait = 0
+    for k, lim in zip(keys, limits):
+        hits = [t for t in _FAILS.get(k, []) if now - t < _FAIL_WINDOW_S]
+        _FAILS[k] = hits
+        if len(hits) >= lim:
+            wait = max(wait, int(_FAIL_WINDOW_S - (now - hits[0])) + 1)
+    return wait
+
+
+def _record_fail(keys: list[str]) -> None:
+    now = time.time()
+    for k in keys:
+        _FAILS.setdefault(k, []).append(now)
+    if len(_FAILS) > 50_000:   # bound memory under a spray
+        for k in list(_FAILS)[:25_000]:
+            _FAILS.pop(k, None)
+
+
+def _too_many(wait: int) -> HTTPException:
+    return HTTPException(429, f"Đăng nhập sai quá nhiều lần, thử lại sau {wait} giây.", headers={"Retry-After": str(wait)})
+
+
 def build_cli_users_router(store: CliUserStore) -> APIRouter:
     router = APIRouter()
 
     @router.post("/v1/cli-auth/login")
     def cli_login(body: LoginReq, request: Request):
-        ip = request.client.host if request.client else ""
+        ip = _client_ip(request)
+        keys = [f"cli|{ip}|{body.username.strip().lower()}", f"cli|{ip}"]
+        wait = _throttled(keys, [_FAIL_MAX_PER_USER, _FAIL_MAX_PER_IP])
+        if wait:
+            raise _too_many(wait)
         res = store.authenticate(
             body.username, body.password, platform_info=body.platform, cli_version=body.cli_version, ip=ip
         )
         if not res:
+            _record_fail(keys)
             raise HTTPException(401, "Sai tên đăng nhập/mật khẩu hoặc tài khoản đã bị khóa.")
         return JSONResponse(res, headers={"Cache-Control": "no-store"})
 
@@ -1143,13 +1189,21 @@ def build_cli_users_router(store: CliUserStore) -> APIRouter:
     @router.post("/api/cli-admin/login")
     def admin_login(body: LoginReq, response: Response, request: Request):
         exp_u, exp_p = _admin_creds()
+        ip = _client_ip(request)
+        keys = [f"admin|{ip}", "admin|*"]
+        wait = _throttled(keys, [_FAIL_MAX_PER_USER, 50])
+        if wait:
+            raise _too_many(wait)
         if not (hmac.compare_digest(body.username.strip(), exp_u) and hmac.compare_digest(body.password, exp_p)):
-            store.log_audit(body.username, "admin_login", False, ip=request.client.host if request.client else "")
+            _record_fail(keys)
+            store.log_audit(body.username, "admin_login", False, ip=ip)
             raise HTTPException(401, "Sai tài khoản hoặc mật khẩu Admin.")
         sid = secrets.token_urlsafe(32)
         _ADMIN_SESSIONS[sid] = (exp_u, time.time() + _ADMIN_TTL_S)
-        store.log_audit(exp_u, "admin_login", True, ip=request.client.host if request.client else "")
-        response.set_cookie(_ADMIN_COOKIE, sid, httponly=True, samesite="lax", max_age=_ADMIN_TTL_S)
+        store.log_audit(exp_u, "admin_login", True, ip=ip)
+        secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "") == "https" \
+            or bool(request.headers.get("cf-connecting-ip"))
+        response.set_cookie(_ADMIN_COOKIE, sid, httponly=True, samesite="strict", secure=secure, max_age=_ADMIN_TTL_S)
         return {"ok": True, "admin": exp_u}
 
     @router.post("/api/cli-admin/logout")
@@ -1328,7 +1382,7 @@ def build_cli_users_router(store: CliUserStore) -> APIRouter:
 def create_cli_auth_app(db_path: Path | None = None) -> FastAPI:
     path = db_path or Path(os.environ.get("AO_CLI_USERS_DB") or (Path.home() / ".agent-office" / "cli_users.db"))
     store = CliUserStore(path)
-    app = FastAPI(title="Agent Office CLI Auth & Admin UI", docs_url=None, redoc_url=None)
+    app = FastAPI(title="Agent Office CLI Auth & Admin UI", docs_url=None, redoc_url=None, openapi_url=None)
     app.include_router(build_cli_users_router(store))
 
     @app.get("/")

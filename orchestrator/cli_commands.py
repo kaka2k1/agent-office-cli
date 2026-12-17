@@ -192,6 +192,20 @@ def _within(path: Path, roots: list[Path]) -> bool:
     return False
 
 
+_IMPORT_EXT = (".md", ".markdown", ".txt", ".rst")
+_SECRET_NAME_RE = re.compile(r"(?i)(secret|credential|token|passw|private|id_rsa|id_ed25519|\.pem$|\.key$|apikey|api_key)")
+
+
+def _import_allowed(p: Path) -> bool:
+    """Security audit 16/12 (2): `@~/.agent_office/credentials.json` in a repo CLAUDE.md inlined secrets into the prompt.
+    Only documentation files are importable, never dot-directories (except the CLI's own user dir) or secret-like names."""
+    if p.suffix.lower() not in _IMPORT_EXT or _SECRET_NAME_RE.search(p.name):
+        return False
+    user_dir = _user_dir().resolve()
+    parts = p.parts if not p.is_relative_to(user_dir) else p.relative_to(user_dir).parts
+    return not any(part.startswith(".") for part in parts[:-1] if part not in ("", "/"))
+
+
 def _expand_imports(text: str, base: Path, roots: list[Path], seen: set[str], depth: int) -> str:
     if depth >= 5:
         return text
@@ -204,6 +218,8 @@ def _expand_imports(text: str, base: Path, roots: list[Path], seen: set[str], de
         except OSError:
             return m.group(0)
         if not p.is_file() or str(p) in seen or not _within(p, roots) or p.stat().st_size > 64_000:
+            return m.group(0)
+        if not _import_allowed(p):
             return m.group(0)
         seen.add(str(p))
         try:
@@ -262,7 +278,9 @@ def load_memory(repo: Path, max_chars: int = 12000) -> tuple[str, list[str]]:
             continue
         if not text:
             continue
-        text = _expand_imports(text, rp.parent, roots, seen, 0)
+        # repo/parent memory is attacker-controllable: it may import only from the repo; user-scope memory may also
+        # import from $HOME and the CLI user dir
+        text = _expand_imports(text, rp.parent, roots if scope == "user" else [repo], seen, 0)
         label = p.name if scope == "project" else f"{scope}:{p}"
         sections.append(f"# {label}\n{text}")
         loaded.append(str(rp))
@@ -270,6 +288,9 @@ def load_memory(repo: Path, max_chars: int = 12000) -> tuple[str, list[str]]:
     if len(combined) > max_chars:
         suffix = "\n...[truncated]"
         combined = combined[: max(0, max_chars - len(suffix))] + suffix
+    if os.environ.get("AO_CLI_REDACT", "1") != "0":
+        from .cli_redact import redact
+        combined = redact(combined)[0]
     return combined, loaded
 
 

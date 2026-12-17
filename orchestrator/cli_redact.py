@@ -48,7 +48,16 @@ _JWT_RE = re.compile(
     r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_-])"
 )
 
+_MISC_TOKEN_RE = re.compile(   # security audit 16/12: HF, npm, Tailscale, Stripe, GitLab, Telegram bot tokens
+    r"(?<![A-Za-z0-9_-])(?:hf_[A-Za-z0-9]{30,}|npm_[A-Za-z0-9]{30,}|tskey-(?:auth|api|client)-[A-Za-z0-9-]{16,}|"
+    r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{20,}|[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}|"
+    # audit 16/12 (2): Discord bot tokens, Slack tokens, Azure storage AccountKey, PEM bodies without BEGIN/END lines
+    r"[MN][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38})(?![A-Za-z0-9_-])"
+    r"|(?<=AccountKey=)[A-Za-z0-9+/]{40,}={0,2}|(?:(?<=\"key\":\")|(?<=\"key\": \"))[0-9a-f]{32}(?![0-9a-f])|(?m:^[A-Za-z0-9+/]{64}$(?:\n^[A-Za-z0-9+/]{16,64}={0,2}$){2,})"
+)
+
 _TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("service_token", _MISC_TOKEN_RE),
     ("anthropic_key", _ANTHROPIC_KEY_RE),
     ("openrouter_key", _OPENROUTER_KEY_RE),
     ("openai_key", _OPENAI_KEY_RE),
@@ -68,7 +77,7 @@ _AWS_SECRET_KV_RE = re.compile(
 
 _GENERIC_KV_RE = re.compile(
     r"(?im)"
-    r"(?P<prefix>(?:^|(?<=[\s,{(\[]))(?:export[ \t]+)?(?P<kq>[\"']?)(?P<key>(?:[A-Za-z0-9_-]*[-_])?(?:password|passwd|secret(?:[-_]key)?|token|api[-_]?key))(?P=kq)[ \t]*(?P<sep>[:=])(?![=><])[ \t]*)"
+    r"(?P<prefix>(?:^|(?<=[\s,{(\[]))(?:export[ \t]+)?(?P<kq>[\"']?)(?P<key>(?:[A-Za-z0-9_-]*[-_])?(?:password|passwd|pass|pwd|secret(?:[-_]key)?|token|api[-_]?key|sk|private[-_]?key))(?P=kq)[ \t]*(?P<sep>[:=])(?![=><])[ \t]*)"
     r"(?P<val>\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^\r\n,;}\])]+)"
 )
 

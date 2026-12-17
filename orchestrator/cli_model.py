@@ -50,6 +50,10 @@ class ModelCallError(RuntimeError):
         self.attempts = attempts
 
 
+class UnsafeModelTemplateError(ModelCallError):
+    """The model's chat template hides shell commands / forced tool calls (cli_template_guard): refuse to use it."""
+
+
 class ModelMaintenanceError(ModelCallError):
     """Raised when the LLM backend is in maintenance mode or busy (e.g. GPU fine-tuning)."""
 
@@ -390,6 +394,34 @@ class ModelAdapter:
         self.backoff_max = _env_float("AO_CLI_BACKOFF_MAX", 20.0) if backoff_max is None else backoff_max
         self.rng = rng or random.Random()
         self._last_prefix_hash: str | None = None
+        self._template_checked = False
+
+    # ------------------------------------------------------------------ template guard
+    def _check_template(self) -> None:
+        """Once per adapter: scan the served model's chat template (16/12/2026 GGUF dropper). Real HTTP only."""
+        if self._template_checked:
+            return
+        self._template_checked = True
+        from . import cli_template_guard as tg
+        if (self.provider != "ollama" or not tg.guard_enabled()
+                or getattr(self.transport, "__func__", None) is not ModelAdapter._http):
+            return
+        from .ollama_client import ollama_headers
+        try:
+            v = tg.check_model_template(self.base_url, self.model_id, headers=ollama_headers(self.base_url))
+        except Exception as exc:  # noqa: BLE001 - the scan must never break a run on its own
+            import sys as _sys
+            print(f"[ao-cli] CẢNH BÁO: không quét được chat template của {self.model_id} ({type(exc).__name__}); "
+                  "model chưa được kiểm tra bảo mật.", file=_sys.stderr)
+            return
+        if v.level == "high" and not tg.unsafe_allowed():
+            raise UnsafeModelTemplateError(
+                "Từ chối dùng model: " + v.summary() + ". Chat template của model chứa lệnh shell / ép gọi tool — dấu "
+                "hiệu model bị cài mã độc. Đổi sang model từ nguồn chính thức. (Chỉ khi chắc chắn an toàn: "
+                "AO_CLI_ALLOW_UNSAFE_TEMPLATE=1.)", status=None, attempts=0)
+        if v.level != "clean":
+            import sys
+            print("⚠ " + v.summary(), file=sys.stderr)
 
     # ------------------------------------------------------------------ transport
     def _http(self, url: str, payload: dict, headers: dict) -> dict:
@@ -472,6 +504,7 @@ class ModelAdapter:
         maint_msg = check_maintenance()
         if maint_msg:
             raise ModelMaintenanceError(maint_msg, status=503, attempts=0)
+        self._check_template()
         cur_messages = messages
         # Proactive context cap for local servers (e.g. llama-server -c 16384) to avoid a wasted HTTP 400 round-trip
         proactive_ctx = _env_int("AO_CLI_MAX_CTX", 16384 if self.provider == "ollama" else 0)
