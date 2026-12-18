@@ -745,7 +745,7 @@ _REPL_BUILTINS = {
     "/help": "Danh sách lệnh và cách dùng",
     "/models": "Liệt kê model Ollama và nạp gợi ý cho /model",
     "/skills": "Liệt kê/cài/xóa skill (/skills [install <url|owner/repo> [--global] | show <tên> | remove <tên>])",
-    "/mcp": "Tên máy chủ MCP đã cấu hình",
+    "/mcp": "Quản lý máy chủ MCP (/mcp [add <tên> <lệnh> [args...] [--global] | remove <tên> [--global]])",
     "/model [tên|auto]": "Xem hoặc chọn model cho phiên",
     "/agent <vai-trò> <việc>": "Chạy riêng một agent chỉ đọc trong phiên mới",
     "/review [phạm vi]": "Rà soát mã bằng reviewer chỉ đọc",
@@ -779,6 +779,11 @@ _REPL_BUILTINS = {
     "/schedule <add|list|cancel>": "Đặt hẹn giờ nhắc tự động trong phiên REPL",
     "/pr-review [base_ref]": "Rà soát PR diff chỉ đọc so với nhánh/commit gốc (mặc định HEAD~1)",
     "/map [từ khoá]": "In bản đồ tệp & biểu tượng AST của kho mã (nhanh, 1 lệnh)",
+    "/init [--force]": "Tự động phân tích repo và tạo file AGENTS.md chuẩn",
+    "/export [tệp] [--json]": "Xuất lịch sử phiên hiện tại ra Markdown hoặc JSON",
+    "/provider [ollama|openai|anthropic|gemini] [model]": "Xem trạng thái hoặc chuyển nhà cung cấp LLM",
+    "/worktree <list|create <tên>|remove <nhánh>>": "Quản lý git worktree cô lập để thử nghiệm song song",
+    "/commit [ghi chú]": "Xem diff và tạo git commit chuẩn (có hỏi xác nhận trước khi commit)",
     "/status": "Xem trạng thái phiên (mode, permission, sandbox, version)",
     "/doctor": "Kiểm tra môi trường, sandbox và kết nối LLM",
     "/update [--check]": "Kiểm tra hoặc cập nhật phiên bản mới (xác minh SHA-256)",
@@ -1021,6 +1026,147 @@ def _apply_slash_workflow(
             return (True, None)
         print("Cách dùng: /skills [install <url|owner/repo[@skill]> [--global] | show <tên> | remove <tên> [--global]]")
         return (True, None)
+
+    if cmd == "/init":
+        from orchestrator.cli_power_cmds import generate_agents_md
+        force = "--force" in rest.split() or "-f" in rest.split()
+        res = generate_agents_md(Path(args.repo), force=force)
+        if not res.get("ok"):
+            print(f"[/init] {res.get('error')}", file=sys.stderr)
+        else:
+            stacks_s = ", ".join(res.get("stacks") or ["general"])
+            print(f"[/init] Đã tạo {res['path']} ({res['bytes']} bytes; stacks: {stacks_s}).")
+        return (True, None)
+
+    if cmd == "/mcp" and rest:
+        from orchestrator.cli_power_cmds import mcp_add_server, mcp_remove_server
+        import shlex
+        try:
+            parts = shlex.split(rest)
+        except ValueError:
+            parts = rest.split()
+        sub = parts[0].lower()
+        sub_args = [t for t in parts[1:] if t not in ("--global", "-g")]
+        global_flag = any(t in ("--global", "-g") for t in parts[1:])
+        if sub in ("add", "install"):
+            if len(sub_args) < 2:
+                print("Cách dùng: /mcp add <tên> <lệnh> [args...] [--global]")
+                return (True, None)
+            res = mcp_add_server(Path(args.repo), sub_args[0], sub_args[1], sub_args[2:], global_scope=global_flag)
+            if not res.get("ok"):
+                print(f"[/mcp add] Lỗi: {res.get('error')}", file=sys.stderr)
+            else:
+                print(f"[/mcp add] Đã lưu `{res['name']}` ({res['scope']}) -> {res['path']}")
+            return (True, None)
+        if sub in ("remove", "rm", "delete"):
+            if not sub_args:
+                print("Cách dùng: /mcp remove <tên> [--global]")
+                return (True, None)
+            res = mcp_remove_server(Path(args.repo), sub_args[0], global_scope=global_flag)
+            if not res.get("ok"):
+                print(f"[/mcp remove] Lỗi: {res.get('error')}", file=sys.stderr)
+            else:
+                print(f"[/mcp remove] Đã xóa `{res['name']}` ({res['scope']}) khỏi {res['path']}")
+            return (True, None)
+        print("Cách dùng: /mcp [add <tên> <lệnh> [args...] [--global] | remove <tên> [--global]]")
+        return (True, None)
+
+    if cmd == "/export":
+        from orchestrator.cli_power_cmds import export_session
+        parts = rest.split()
+        fmt = "json" if "--json" in parts else "md"
+        out_args = [t for t in parts if t != "--json"]
+        out_path = out_args[0] if out_args else None
+        res = export_session(
+            getattr(args, "session_db", None),
+            last_session,
+            Path(args.repo),
+            out_path=out_path,
+            fmt=fmt,
+        )
+        if not res.get("ok"):
+            print(f"[/export] Lỗi: {res.get('error')}", file=sys.stderr)
+        else:
+            print(f"[/export] Đã xuất phiên `{res['session_id']}` ({res['messages']} tin nhắn, {res['format']}) -> {res['path']}")
+        return (True, None)
+
+    if cmd == "/provider":
+        from orchestrator.cli_providers import PROVIDERS, build_provider_config
+        parts = rest.split()
+        if not parts:
+            cur = os.environ.get("AO_CLI_PROVIDER", "ollama")
+            print(f"Provider hiện tại: `{cur}` (model: `{_active_model(args)}`)")
+            for p in PROVIDERS:
+                cfg = build_provider_config(provider=p, model=getattr(args, "model", None))
+                key_state = "đã cấu hình" if cfg.api_key else ("không cần/local" if p == "ollama" else "chưa đặt API key")
+                print(f"  - {p:<10} url={cfg.base_url}  key={key_state}")
+            print("Đổi nhanh: /provider <ollama|openai|anthropic|gemini> [model]")
+            return (True, None)
+        chosen = parts[0].lower()
+        if chosen not in PROVIDERS:
+            print(f"Provider không hợp lệ `{chosen}`. Chọn: {', '.join(PROVIDERS)}", file=sys.stderr)
+            return (True, None)
+        os.environ["AO_CLI_PROVIDER"] = chosen
+        if len(parts) >= 2:
+            args.model = parts[1]
+            os.environ["AO_CLI_MODEL"] = parts[1]
+        cfg = build_provider_config(provider=chosen, model=getattr(args, "model", None))
+        print(f"[/provider] Đã chuyển sang `{cfg.provider}` (model: `{cfg.model}`, url: {cfg.base_url}).")
+        return (True, None)
+
+    if cmd == "/worktree":
+        from orchestrator.cli_power_cmds import list_worktrees
+        from orchestrator.cli_worktree import WorktreeHandle, create_worktree, remove_worktree
+        parts = rest.split()
+        sub = parts[0].lower() if parts else "list"
+        repo = Path(args.repo)
+        if sub == "list":
+            wts = list_worktrees(repo)
+            if not wts:
+                print("(không có git worktree nào)")
+            else:
+                for wt in wts:
+                    print(f"  {wt.get('worktree', '')}  [{wt.get('branch', wt.get('HEAD', ''))}]")
+            return (True, None)
+        if sub in ("create", "add"):
+            name = parts[1] if len(parts) >= 2 else "exp"
+            base_ref = parts[2] if len(parts) >= 3 else "HEAD"
+            try:
+                h = create_worktree(repo, name, base_ref=base_ref)
+                print(f"[/worktree] Đã tạo `{h.branch}` -> {h.path}")
+            except Exception as exc:
+                print(f"[/worktree] Lỗi: {exc}", file=sys.stderr)
+            return (True, None)
+        if sub in ("remove", "rm"):
+            if len(parts) < 2:
+                print("Cách dùng: /worktree remove <tên-nhánh-hoặc-đường-dẫn>")
+                return (True, None)
+            target = parts[1]
+            wts = list_worktrees(repo)
+            matched = next(
+                (w for w in wts if target in w.get("branch", "") or target in w.get("worktree", "")),
+                None,
+            )
+            if not matched:
+                print(f"[/worktree] Không tìm thấy worktree khớp `{target}`.", file=sys.stderr)
+                return (True, None)
+            branch_name = matched.get("branch", "").removeprefix("refs/heads/")
+            h = WorktreeHandle(name=target, branch=branch_name, path=Path(matched["worktree"]), base_commit=matched.get("HEAD", ""))
+            ok = remove_worktree(repo, h, delete_branch=bool(branch_name))
+            print(f"[/worktree] {'Đã xóa' if ok else 'Không xóa được'} worktree {h.path}.")
+            return (True, None)
+        print("Cách dùng: /worktree <list | create <tên> [base_ref] | remove <nhánh>>")
+        return (True, None)
+
+    if cmd == "/commit":
+        hint = f" Ghi chú thêm từ người dùng: {rest}" if rest else ""
+        print("[/commit] Đang kiểm tra git diff để soạn commit message chuẩn...")
+        return (
+            True,
+            f"[COMMIT] Chạy `git status -s` và `git diff --staged` (hoặc `git diff` nếu chưa stage), "
+            f"tóm tắt ngắn gọn các thay đổi, đề xuất commit message chuẩn Conventional Commits, "
+            f"và chỉ chạy `git commit` sau khi người dùng xác nhận.{hint}",
+        )
 
     if cmd == "/remember":
         from orchestrator.cli_memory import MemoryStore
@@ -1442,6 +1588,10 @@ def _run_interactive(args: argparse.Namespace) -> int:
             nested.extend(["--protect-check-file", str(protected)])
         for path in args.attach if task_index == 1 else ():
             nested.extend(["--attach", path])
+        from orchestrator.cli_power_cmds import extract_at_file_mentions
+        _, _at_files = extract_at_file_mentions(line, Path(args.repo))
+        for _af in _at_files:
+            nested.extend(["--attach", _af])
         if args.allow_web:
             nested.append("--allow-web")
         if getattr(args, "allow_computer", False):
