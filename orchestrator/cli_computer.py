@@ -22,7 +22,10 @@ _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_+:-]{1,40}$")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 _BROWSER_ACTIONS = ("open", "snapshot", "click", "fill", "press", "scroll", "screenshot", "eval_text", "close")
-_COMPUTER_ACTIONS = ("screenshot", "click", "double_click", "right_click", "move", "type", "key", "scroll", "window_list")
+_COMPUTER_ACTIONS = (
+    "screenshot", "click", "double_click", "right_click", "move", "drag",
+    "type", "key", "scroll", "window_list", "clipboard_get", "clipboard_set", "a11y_tree",
+)
 
 
 def default_allow_computer() -> bool:
@@ -236,8 +239,39 @@ def _desktop_env(display_arg: str | None) -> tuple[dict[str, str] | None, str]:
     return env, ""
 
 
-def _run_cmd(cmd: list[str], env: dict[str, str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout, shell=False, check=False)
+def encode_image_base64(path: Path, max_bytes: int = 4_000_000) -> str | None:
+    """Encode an image file as base64 for multimodal Ollama/OpenAI vision payloads."""
+    import base64
+    if not path.is_file() or path.stat().st_size > max_bytes:
+        return None
+    return base64.b64encode(path.read_bytes()).decode("ascii")
+
+
+def draw_coordinate_grid(img_path: Path, step: int = 100) -> Path | None:
+    """Optionally overlay a Set-of-Mark coordinate grid onto a screenshot (requires Pillow)."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    try:
+        im = Image.open(img_path).convert("RGB")
+        draw = ImageDraw.Draw(im)
+        w, h = im.size
+        for x in range(step, w, step):
+            draw.line([(x, 0), (x, h)], fill=(255, 64, 64), width=1)
+            draw.text((x + 2, 2), str(x), fill=(255, 64, 64))
+        for y in range(step, h, step):
+            draw.line([(0, y), (w, y)], fill=(255, 64, 64), width=1)
+            draw.text((2, y + 2), str(y), fill=(255, 64, 64))
+        out = img_path.with_name(img_path.stem + "_grid.png")
+        im.save(out)
+        return out
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _run_cmd(cmd: list[str], env: dict[str, str], timeout: int = 15, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, env=env, input=input_text, capture_output=True, text=True, timeout=timeout, shell=False, check=False)
 
 
 def run_computer_action(state: Any, args: dict[str, Any]) -> dict[str, Any]:
@@ -266,7 +300,16 @@ def run_computer_action(state: Any, args: dict[str, Any]) -> dict[str, Any]:
                 if shutil.which(bin_name):
                     p = _run_cmd(cmd, env)
                     if p.returncode == 0 and out.is_file():
-                        return {"ok": True, "action": "screenshot", "tool": bin_name, "path": str(out), "display": env["DISPLAY"]}
+                        res: dict[str, Any] = {"ok": True, "action": "screenshot", "tool": bin_name, "path": str(out), "display": env["DISPLAY"]}
+                        if args.get("grid"):
+                            gp = draw_coordinate_grid(out)
+                            if gp:
+                                res["grid_path"] = str(gp)
+                        if args.get("include_base64") or os.environ.get("AO_CLI_VISION", "0").strip() == "1":
+                            b64 = encode_image_base64(Path(res.get("grid_path") or out))
+                            if b64:
+                                res["image_base64"] = b64
+                        return res
                     return {"ok": False, "action": "screenshot", "tool": bin_name, "error": (p.stderr or p.stdout)[:240]}
             return {"ok": False, "error": "No screenshot tool found. Install scrot (sudo apt install scrot) or grim."}
 
@@ -285,8 +328,74 @@ def run_computer_action(state: Any, args: dict[str, Any]) -> dict[str, Any]:
                 return {"ok": True, "action": "window_list", "windows": names}
             return {"ok": False, "error": "wmctrl or xdotool not found. Install: sudo apt install xdotool wmctrl"}
 
+        if action == "clipboard_get":
+            for bin_name, cmd in (
+                ("xclip", ["xclip", "-o", "-selection", "clipboard"]),
+                ("xsel", ["xsel", "--clipboard", "--output"]),
+                ("wl-paste", ["wl-paste", "--no-newline"]),
+            ):
+                if shutil.which(bin_name):
+                    p = _run_cmd(cmd, env)
+                    return {"ok": p.returncode == 0, "action": "clipboard_get", "tool": bin_name,
+                            "text": (p.stdout or "")[:4000], "error": (p.stderr or "")[:200] if p.returncode else ""}
+            return {"ok": False, "error": "Clipboard tool not found. Install xclip, xsel, or wl-clipboard."}
+
+        if action == "clipboard_set":
+            txt = str(args.get("text") or "")
+            if len(txt) > 20000:
+                return {"ok": False, "error": "clipboard_set text exceeds 20,000 chars."}
+            for bin_name, cmd in (
+                ("xclip", ["xclip", "-i", "-selection", "clipboard"]),
+                ("xsel", ["xsel", "--clipboard", "--input"]),
+                ("wl-copy", ["wl-copy"]),
+            ):
+                if shutil.which(bin_name):
+                    p = _run_cmd(cmd, env, input_text=txt)
+                    return {"ok": p.returncode == 0, "action": "clipboard_set", "tool": bin_name,
+                            "chars": len(txt), "error": (p.stderr or "")[:200] if p.returncode else ""}
+            return {"ok": False, "error": "Clipboard tool not found. Install xclip, xsel, or wl-clipboard."}
+
+        if action == "a11y_tree":
+            # Read Linux desktop accessibility / window structure without requiring Vision
+            nodes: list[dict[str, Any]] = []
+            try:
+                import pyatspi  # type: ignore
+                desktop = pyatspi.Registry.getDesktop(0)
+                for app in desktop:
+                    if not app or not app.name:
+                        continue
+                    children = []
+                    for i in range(min(app.childCount, 8)):
+                        ch = app.getChildAtIndex(i)
+                        if ch:
+                            children.append({"role": ch.getRoleName(), "name": (ch.name or "")[:80]})
+                    nodes.append({"app": app.name[:60], "children": children})
+                    if len(nodes) >= 20:
+                        break
+                return {"ok": True, "action": "a11y_tree", "source": "pyatspi", "nodes": nodes}
+            except Exception:  # noqa: BLE001
+                pass
+            if shutil.which("wmctrl"):
+                p = _run_cmd(["wmctrl", "-lG"], env)
+                return {"ok": p.returncode == 0, "action": "a11y_tree", "source": "wmctrl",
+                        "windows": p.stdout.splitlines()[:40]}
+            return {"ok": False, "error": "Neither pyatspi nor wmctrl available for desktop accessibility tree."}
+
         if not shutil.which("xdotool"):
             return {"ok": False, "error": "xdotool is required for GUI input. Install: sudo apt install xdotool"}
+
+        if action == "drag":
+            x1, e1 = _validate_coord(args.get("x"), "x")
+            y1, e2 = _validate_coord(args.get("y"), "y")
+            x2, e3 = _validate_coord(args.get("to_x"), "to_x")
+            y2, e4 = _validate_coord(args.get("to_y"), "to_y")
+            if e1 or e2 or e3 or e4:
+                return {"ok": False, "error": e1 or e2 or e3 or e4}
+            cmd = ["xdotool", "mousemove", "--sync", str(x1), str(y1), "mousedown", "1",
+                   "mousemove", "--sync", str(x2), str(y2), "mouseup", "1"]
+            p = _run_cmd(cmd, env)
+            return {"ok": p.returncode == 0, "action": "drag", "from": [x1, y1], "to": [x2, y2],
+                    "error": (p.stderr or p.stdout)[:200] if p.returncode else ""}
 
         if action in ("click", "double_click", "right_click", "move"):
             x, ex = _validate_coord(args.get("x"), "x")

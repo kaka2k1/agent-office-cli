@@ -545,14 +545,21 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "computer_action": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["screenshot", "click", "double_click", "right_click", "move", "type", "key", "scroll", "window_list"]},
+            "action": {"type": "string", "enum": [
+                "screenshot", "click", "double_click", "right_click", "move", "drag",
+                "type", "key", "scroll", "window_list", "clipboard_get", "clipboard_set", "a11y_tree",
+            ]},
             "x": {"type": "integer", "minimum": 0, "maximum": 10000},
             "y": {"type": "integer", "minimum": 0, "maximum": 10000},
+            "to_x": {"type": "integer", "minimum": 0, "maximum": 10000},
+            "to_y": {"type": "integer", "minimum": 0, "maximum": 10000},
             "text": {"type": "string"},
             "key": {"type": "string"},
             "delta": {"type": "integer", "minimum": -20, "maximum": 20},
             "path": {"type": "string"},
             "display": {"type": "string"},
+            "grid": {"type": "boolean"},
+            "include_base64": {"type": "boolean"},
         },
         "required": ["action"],
         "additionalProperties": False,

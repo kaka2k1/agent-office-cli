@@ -1,6 +1,6 @@
 {
   "name": "@kaka2k1/agent-office-cli",
-  "version": "0.1.17",
+  "version": "0.2.0",
   "description": "Security-first local LLM coding agent CLI (Windows & Linux) with E3 defaults and optional E4_LEAN and SHA-256 verified auto-updates",
   "license": "MIT",
   "type": "commonjs",

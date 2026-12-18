@@ -193,6 +193,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--backend", choices=("native", "agy", "codex"), default="native", help="Bộ thực thi vòng lặp")
     parser.add_argument("--allow-web", action="store_true", default=False, help="Cho phép công cụ web_search/web_fetch (mặc định tắt)")
     parser.add_argument("--allow-computer", action="store_true", default=False, help="Cho phép Computer Use & điều khiển trình duyệt Playwright (mặc định tắt)")
+    parser.add_argument("--provider", choices=("ollama", "openai", "anthropic", "gemini"), default="ollama", help="Nhà cung cấp model LLM (ollama/openai/anthropic/gemini)")
+    parser.add_argument("--stream", action="store_true", default=False, help="Bật in token trực tiếp (streaming) trong terminal")
+    parser.add_argument("--max-wall-s", type=float, default=None, help="Giới hạn thời gian chạy tối đa (giây) cho chế độ headless/CI")
+    parser.add_argument("--max-tokens", type=int, default=None, help="Giới hạn tổng token tối đa cho chế độ headless/CI")
     parser.add_argument("--context-budget", type=int, default=None, help="Ghi đè giới hạn ký tự ngữ cảnh cho compaction")
     parser.add_argument("--max-loops", type=int, default=None, help="Ghi đè số vòng lặp tối đa của mode")
     parser.add_argument("--sandbox", choices=("off", "auto", "bwrap"), default=None, help="Chế độ sandbox cho bash (off, auto, bwrap)")
@@ -767,6 +771,13 @@ _REPL_BUILTINS = {
     "/sandbox <bwrap|auto|off>": "Xem hoặc đổi chế độ sandbox",
     "/web <on|off|câu hỏi>": "Bật/tắt tìm kiếm web (web_search + web_fetch) hoặc hỏi có trích nguồn",
     "/computer <on|off>": "Bật/tắt Computer Use & điều khiển web Playwright (mặc định tắt)",
+    "/remember <ghi nhớ>": "Lưu ghi nhớ xuyên phiên vào .agent_office/memory.jsonl",
+    "/memories": "Xem danh sách ghi nhớ xuyên phiên đã lưu",
+    "/forget <id>": "Xoá một ghi nhớ xuyên phiên theo ID",
+    "/rewind [mốc]": "Xem hoặc tua ngược đồng thời file code và hội thoại về mốc cũ",
+    "/bg <start|list|status|kill>": "Chạy và quản lý tác vụ nền theo PID",
+    "/schedule <add|list|cancel>": "Đặt hẹn giờ nhắc tự động trong phiên REPL",
+    "/pr-review [base_ref]": "Rà soát PR diff chỉ đọc so với nhánh/commit gốc (mặc định HEAD~1)",
     "/status": "Xem trạng thái phiên (mode, permission, sandbox, version)",
     "/doctor": "Kiểm tra môi trường, sandbox và kết nối LLM",
     "/update [--check]": "Kiểm tra hoặc cập nhật phiên bản mới (xác minh SHA-256)",
@@ -947,6 +958,116 @@ def _apply_slash_workflow(
         args.sandbox = rest
         print(f"[/sandbox] Đã chuyển sandbox sang `{args.sandbox}`.")
         return (True, None)
+
+    if cmd == "/remember":
+        from orchestrator.cli_memory import MemoryStore
+        if not rest:
+            print("Cách dùng: /remember <quy tắc hoặc ghi nhớ cần lưu xuyên phiên>")
+            return (True, None)
+        rec = MemoryStore.for_repo(Path(args.repo)).remember(rest)
+        print(f"[/remember] Đã lưu [{rec['id']}]: {rec['text']}")
+        return (True, None)
+
+    if cmd == "/memories":
+        from orchestrator.cli_memory import MemoryStore
+        rows = MemoryStore.for_repo(Path(args.repo)).list_memories()
+        if not rows:
+            print("Chưa có ghi nhớ nào. Dùng /remember <nội dung>.")
+        else:
+            for r in rows:
+                print(f"  [{r['id']}] {r['text']}")
+        return (True, None)
+
+    if cmd == "/forget":
+        from orchestrator.cli_memory import MemoryStore
+        if not rest:
+            print("Cách dùng: /forget <id>")
+            return (True, None)
+        ok = MemoryStore.for_repo(Path(args.repo)).forget(rest.strip())
+        print(f"[/forget] {'Đã xoá' if ok else 'Không tìm thấy'} ID `{rest.strip()}`.")
+        return (True, None)
+
+    if cmd == "/rewind":
+        from orchestrator.cli_rewind import RewindManager
+        rm = RewindManager(Path(args.repo), session_id=last_session or "default")
+        if not rest:
+            cps = rm.list_checkpoints()
+            if not cps:
+                print("Chưa có mốc rewind nào trong phiên này.")
+            else:
+                for c in cps[-10:]:
+                    print(f"  {c['checkpoint_id']}  turn={c['turn']}  msgs={c['message_count']}  {c['label']}")
+            return (True, None)
+        res = rm.rewind_to(rest.strip())
+        if res.get("ok"):
+            print(f"[/rewind] Đã tua về {res['checkpoint_id']} (khôi phục {len(res['restored_files'])} tệp, xoá {len(res['deleted_files'])} tệp mới).")
+        else:
+            print(f"[/rewind] Lỗi: {res.get('error')}")
+        return (True, None)
+
+    if cmd == "/bg":
+        from orchestrator.cli_background import BackgroundManager
+        mgr = getattr(args, "_bg_manager", None)
+        if mgr is None:
+            mgr = BackgroundManager(Path(args.repo))
+            args._bg_manager = mgr
+        sub, _, arg = rest.partition(" ")
+        sub = sub.strip().lower()
+        if sub == "start" and arg.strip():
+            st = mgr.start(arg.strip())
+            print(f"[/bg] Đã bật {st['task_id']} (PID {st['pid']}): {st['command']}")
+        elif sub in ("", "list"):
+            tasks = mgr.list_tasks()
+            if not tasks:
+                print("Không có tác vụ nền nào.")
+            for t in tasks:
+                state_s = "RUNNING" if t["running"] else f"EXIT({t['returncode']})"
+                print(f"  {t['task_id']}  PID={t['pid']}  {state_s}  {t['elapsed_s']}s  {t['command']}")
+        elif sub == "status" and arg.strip():
+            st = mgr.status(arg.strip())
+            print(json.dumps(st, ensure_ascii=False, indent=2) if st else f"Không tìm thấy {arg.strip()}")
+        elif sub == "kill" and arg.strip():
+            ok = mgr.kill(arg.strip())
+            print(f"[/bg] {'Đã dừng' if ok else 'Không tìm thấy'} {arg.strip()}.")
+        else:
+            print("Cách dùng: /bg start <lệnh> | /bg list | /bg status <id> | /bg kill <id>")
+        return (True, None)
+
+    if cmd == "/schedule":
+        from orchestrator.cli_background import ReplScheduler
+        sched = getattr(args, "_scheduler", None)
+        if sched is None:
+            sched = ReplScheduler()
+            args._scheduler = sched
+        parts = rest.split(maxsplit=2)
+        sub = parts[0].lower() if parts else "list"
+        if sub == "add" and len(parts) == 3:
+            try:
+                sec = float(parts[1])
+                job = sched.add(sec, parts[2])
+                print(f"[/schedule] Đã đặt {job.job_id} sau {sec:.0f}s: {job.prompt}")
+            except ValueError as exc:
+                print(f"[/schedule] Lỗi: {exc}")
+        elif sub == "cancel" and len(parts) >= 2:
+            ok = sched.cancel(parts[1])
+            print(f"[/schedule] {'Đã huỷ' if ok else 'Không tìm thấy'} {parts[1]}.")
+        else:
+            jobs = sched.list_jobs()
+            if not jobs:
+                print("Không có lịch hẹn nào. Dùng: /schedule add <giây> <lời nhắc>")
+            for j in jobs:
+                print(f"  {j['job_id']}  {j['delay_s']}s  fired={j['fired']}  cancelled={j['cancelled']}  {j['prompt']}")
+        return (True, None)
+
+    if cmd == "/pr-review":
+        base_ref = rest.strip() or "HEAD~1"
+        args.permission_mode = "plan"
+        print(f"[/pr-review] Chế độ rà soát PR chỉ đọc (so với `{base_ref}`).")
+        return (
+            True,
+            f"[PR_REVIEW] Không sửa file. Chạy `git diff {base_ref}` để rà soát mọi thay đổi theo mức độ nghiêm trọng "
+            f"(bug, bảo mật, hiệu năng, thiếu test) và đề xuất sửa cụ thể theo từng file/dòng.",
+        )
 
     if cmd == "/computer":
         if rest in ("on", "off"):
