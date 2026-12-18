@@ -53,6 +53,69 @@ class Skill:
     description: str
     path: Path
     _root: Path | None = field(default=None, repr=False, compare=False)
+    _builtin_body: str | None = field(default=None, repr=False, compare=False)
+
+
+BUILTIN_DOMAIN_SKILLS: dict[str, tuple[str, str]] = {
+    "uav-px4-ros2": (
+        "UAV / robotics engineering workflow for PX4, ArduPilot, MAVLink, and ROS 2 (SITL-first verification, safety bounds, no live arming).",
+        """# UAV Engineering Workflow (PX4 / ArduPilot / MAVLink / ROS 2)
+
+## Core Safety Rules
+1. **SITL-first, never live hardware**: Always test flight logic, controllers, and mission scripts in SITL (Gazebo / jMAVSim / ArduPilot SITL / ROS 2 bag replay) before touching real airframes.
+2. **Never arm or actuate real hardware automatically**: Never run live arming, takeoff, motor-test, or flash/upload commands (`pio run -t upload`, `idf.py flash`, `mavproxy --master=/dev/tty*`) without explicit human confirmation.
+3. **Preserve safety parameters**: Check geofence, RTL altitude, battery failsafe, EKF/attitude limits, and PID gain bounds before editing `.param`, YAML, or C++ controller constants.
+
+## Standard Workflow
+1. Call `repo_map` to inspect detected UAV stacks (`PX4 / ArduPilot`, `ROS 2`) and C/C++ symbols.
+2. Make minimal, surgical edits to C++/Python nodes, URDF/Xacro/SDF models, or launch/parameter files.
+3. Verify locally with non-destructive build/test commands:
+   - ROS 2: `colcon build --symlink-install` and `colcon test`
+   - CMake / PX4 / ArduPilot: `cmake --build build` / unit tests (`ctest`)
+   - Static checks: `xmllint` / `yamllint` / `cppcheck` if installed.
+4. Report exact build/test output, parameter diffs, and any hardware steps the human operator must run manually (e.g., bench prop-off test, QGroundControl/Mission Planner upload).
+""",
+    ),
+    "iot-embedded-firmware": (
+        "IoT & embedded firmware workflow for PlatformIO, ESP-IDF, Arduino, STM32, ESPHome, and KiCad (compile-first, flash-gated, secret-safe).",
+        """# IoT & Embedded Firmware Workflow (PlatformIO / ESP-IDF / Arduino / KiCad)
+
+## Core Safety Rules
+1. **Compile and unit-test first**: Always verify with `pio run`, `pio test`, `idf.py build`, `arduino-cli compile`, or `kicad-cli erc/drc` before suggesting hardware flashing.
+2. **Flashing is human-gated**: Serial/SWD flashing (`pio run -t upload`, `idf.py flash`, `esptool`, `avrdude`, `openocd`, `st-flash`) touches physical hardware and requires `--sandbox off` plus explicit user approval.
+3. **Never hardcode or commit secrets**: Keep Wi-Fi SSID/passwords, MQTT/TLS keys, and OTA tokens in gitignored headers (e.g., `secrets.h.example` vs `secrets.h`) or `sdkconfig.defaults` templates.
+4. **Watch MCU constraints**: Be mindful of RAM/Flash budgets, ISR safety (`IRAM_ATTR`, no blocking/heap alloc inside ISRs), watchdog timers, and pin/voltage conflicts.
+
+## Standard Workflow
+1. Call `repo_map` to inspect detected IoT stacks (`PlatformIO`, `ESP-IDF`, `Arduino`, `KiCad`) and `.c`/`.cpp`/`.h`/`.ino` symbols.
+2. Check board/env configuration (`platformio.ini`, `sdkconfig`, `CMakeLists.txt`, `pins.h`).
+3. Make minimal edits and run safe build/check commands (`pio run`, `pio test`, `idf.py build`, `arduino-cli compile`, `kicad-cli erc`).
+4. Report binary size/warnings if available, and provide the exact flash/monitor command for the user to run on their connected serial port.
+""",
+    ),
+}
+
+_STACK_TO_BUILTIN_SKILLS: dict[str, tuple[str, ...]] = {
+    "px4-ardupilot": ("uav-px4-ros2",),
+    "ros2": ("uav-px4-ros2",),
+    "platformio": ("iot-embedded-firmware",),
+    "esp-idf": ("iot-embedded-firmware",),
+    "arduino": ("iot-embedded-firmware",),
+    "kicad": ("iot-embedded-firmware",),
+}
+
+
+def list_builtin_skills() -> list[Skill]:
+    """Return all packaged built-in domain skills."""
+    return [
+        Skill(
+            name=name,
+            description=desc,
+            path=Path(f"<builtin:{name}>"),
+            _builtin_body=body.strip(),
+        )
+        for name, (desc, body) in sorted(BUILTIN_DOMAIN_SKILLS.items())
+    ]
 
 
 def _split_frontmatter(raw_text: str) -> tuple[dict[str, Any], str]:
@@ -103,8 +166,16 @@ def discover_skills(
     repo: str | Path,
     *,
     user_skills_dir: str | Path | None = None,
+    include_builtin_for_stack: bool = True,
+    include_all_builtins: bool = False,
 ) -> list[Skill]:
-    """Discover skills across repo and user directories in priority order, sorted stably by name."""
+    """Discover skills across repo and user directories in priority order, sorted stably by name.
+
+    When ``include_builtin_for_stack`` is True and ``repo`` matches a known UAV/IoT
+    stack (PlatformIO, ESP-IDF, Arduino, ROS 2, PX4/ArduPilot, KiCad), the matching
+    built-in domain skill(s) are automatically included unless overridden by a repo
+    or user skill of the same name.
+    """
     repo_path = Path(repo)
     user_root = Path(user_skills_dir) if user_skills_dir is not None else (Path.home() / ".config" / "agent_office" / "skills")
     roots = (
@@ -161,6 +232,31 @@ def discover_skills(
                     _root=root_resolved,
                 )
 
+    builtin_names: list[str] = []
+    if include_all_builtins:
+        builtin_names = sorted(BUILTIN_DOMAIN_SKILLS.keys())
+    elif include_builtin_for_stack and repo_path.exists() and repo_path.is_dir():
+        try:
+            from .cli_repomap import detect_uav_iot_stack
+
+            detected = detect_uav_iot_stack(repo_path)
+            for stack_id in detected.get("stacks", ()):
+                for bname in _STACK_TO_BUILTIN_SKILLS.get(stack_id, ()):
+                    if bname not in builtin_names:
+                        builtin_names.append(bname)
+        except Exception as exc:  # pragma: no cover - defensive
+            LOG.debug("Skipping built-in stack skill detection: %s", exc)
+
+    for bname in builtin_names:
+        if bname not in seen and bname in BUILTIN_DOMAIN_SKILLS:
+            desc, body = BUILTIN_DOMAIN_SKILLS[bname]
+            seen[bname] = Skill(
+                name=bname,
+                description=desc,
+                path=Path(f"<builtin:{bname}>"),
+                _builtin_body=body.strip(),
+            )
+
     return sorted(seen.values(), key=lambda s: (s.name, str(s.path)))
 
 
@@ -196,15 +292,18 @@ def load_skill(
         available = ", ".join(sorted(s.name for s in skills)) or "(none)"
         raise SkillNotFoundError(f"Unknown skill {target_name!r}. Available: {available}")
 
-    if match._root is not None:
+    if match._builtin_body is not None:
+        body = match._builtin_body
+    elif match._root is not None:
         resolved = _resolve_within_root(match.path, match._root)
         if resolved is None:
             raise ValueError(f"Skill path escapes allowed root or is unreadable: {match.path}")
         raw = resolved.read_text(encoding="utf-8")
+        _, body = _split_frontmatter(raw)
     else:
         raw = match.path.read_text(encoding="utf-8")
+        _, body = _split_frontmatter(raw)
 
-    _, body = _split_frontmatter(raw)
     if max_chars > 0 and len(body) > max_chars:
         suffix = "\n\n[truncated]"
         if max_chars <= len(suffix):
@@ -214,12 +313,14 @@ def load_skill(
 
 
 __all__ = [
+    "BUILTIN_DOMAIN_SKILLS",
     "MAX_SKILL_CHARS",
     "SKILL_TOOL_SCHEMA",
     "SKILL_TOOL_SPEC",
     "Skill",
     "SkillNotFoundError",
     "discover_skills",
+    "list_builtin_skills",
     "load_skill",
     "skills_index_text",
 ]

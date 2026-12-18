@@ -16,7 +16,80 @@ _SKIP_DIRS = {
     ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache", "dist", "build",
     ".ao_sessions", ".ao_checkpoints", ".ao_worktrees", ".ao_screenshots",
 }
-_CODE_EXTS = {".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".c", ".cpp", ".h", ".hpp", ".md", ".toml", ".json", ".yaml", ".yml"}
+_CODE_EXTS = {
+    ".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java",
+    ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".ino",
+    ".cmake", ".xml", ".urdf", ".xacro", ".sdf", ".plan", ".waypoints", ".param",
+    ".kicad_sch", ".kicad_pcb", ".kicad_pro",
+    ".md", ".toml", ".json", ".yaml", ".yml", ".ini",
+}
+_C_CPP_EXTS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".ino"}
+_C_KEYWORDS = {"if", "for", "while", "switch", "catch", "return", "else", "do", "sizeof", "typedef"}
+_C_CLASS_RE = __import__("re").compile(r"^\s*(?:template\s*<[^>]*>\s*)?(class|struct|enum(?:\s+class)?)\s+([A-Za-z_]\w*)")
+_C_FUNC_RE = __import__("re").compile(
+    r"^\s*(?:static\s+|inline\s+|virtual\s+|constexpr\s+|extern\s+)*"
+    r"[A-Za-z_][\w:<>*&\s]{1,48}?\s+([A-Za-z_]\w*(?:::[A-Za-z_]\w*)?)\s*\([^;{}]*\)\s*(?:const\s*)?(?:override\s*)?\{"
+)
+
+
+def _c_cpp_symbols(path: Path, max_syms: int = 12) -> list[str]:
+    """Lightweight regex-based symbol extractor for C/C++/Arduino (.ino) firmware files."""
+    try:
+        src = path.read_text(encoding="utf-8", errors="replace")
+        if len(src) > 200_000:
+            return []
+    except OSError:
+        return []
+    syms: list[str] = []
+    seen: set[str] = set()
+    for line in src.splitlines():
+        m = _C_CLASS_RE.match(line)
+        if m:
+            sig = f"{m.group(1)} {m.group(2)}"
+            if sig not in seen:
+                seen.add(sig)
+                syms.append(sig)
+        else:
+            fm = _C_FUNC_RE.match(line)
+            if fm:
+                name = fm.group(1)
+                base = name.split("::")[-1]
+                if base not in _C_KEYWORDS:
+                    sig = f"fn {name}"
+                    if sig not in seen:
+                        seen.add(sig)
+                        syms.append(sig)
+        if len(syms) >= max_syms:
+            break
+    return syms
+
+
+def detect_uav_iot_stack(repo: Path) -> dict[str, Any]:
+    """Detect common UAV/IoT project toolchains and suggest safe non-flashing build/check commands."""
+    root = Path(repo).resolve()
+    stacks: list[str] = []
+    checks: list[str] = []
+    if (root / "platformio.ini").is_file():
+        stacks.append("platformio")
+        checks.append("pio run")
+    if (root / "sdkconfig").is_file() or (root / "idf_component.yml").is_file() or (
+        (root / "CMakeLists.txt").is_file() and "idf.cmake" in (root / "CMakeLists.txt").read_text(encoding="utf-8", errors="ignore")[:2000]
+    ):
+        stacks.append("esp-idf")
+        checks.append("idf.py build")
+    if any(root.glob("*.ino")):
+        stacks.append("arduino")
+        checks.append("arduino-cli compile")
+    if (root / "package.xml").is_file() and ((root / "CMakeLists.txt").is_file() or (root / "setup.py").is_file()):
+        stacks.append("ros2")
+        checks.append("colcon build")
+    if (root / "Tools" / "autotest").is_dir() or (root / "boards").is_dir() and (root / "ROMFS").is_dir():
+        stacks.append("px4-ardupilot")
+        checks.append("make test")
+    if any(root.glob("*.kicad_pro")):
+        stacks.append("kicad")
+        checks.append("kicad-cli --version")
+    return {"stacks": stacks, "recommended_checks": checks}
 
 
 def _python_symbols(path: Path, max_syms: int = 12) -> list[str]:
@@ -84,7 +157,8 @@ def build_repo_map(
     used = 0
     shown = 0
     for _, rel, p in candidates[:max_files]:
-        syms = _python_symbols(p) if p.suffix == ".py" else []
+        ext = p.suffix.lower()
+        syms = _python_symbols(p) if ext == ".py" else (_c_cpp_symbols(p) if ext in _C_CPP_EXTS else [])
         entry = f"{rel}: {', '.join(syms)}" if syms else rel
         if used + len(entry) + 1 > max_chars:
             break
@@ -92,11 +166,14 @@ def build_repo_map(
         used += len(entry) + 1
         shown += 1
 
+    detected = detect_uav_iot_stack(root)
     return {
         "ok": True,
         "root": str(root),
         "total_scanned": len(candidates),
         "files_shown": shown,
+        "uav_iot_stacks": detected["stacks"],
+        "recommended_checks": detected["recommended_checks"],
         "map": "\n".join(lines),
     }
 

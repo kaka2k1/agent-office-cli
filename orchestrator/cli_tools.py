@@ -1197,12 +1197,16 @@ _DEVNULL_REDIRECT_RE = re.compile(r"(?:\d|&)?>>?\s*/dev/null(?=$|[\s;&|)])")
 _CONFIRM_BASH_RE = re.compile(
     r"\b(?:git\s+(?:reset|clean|rebase|push|branch\s+-[dD]|checkout\s+--)|"
     r"pip3?\s+install|npm\s+(?:install|i|uninstall)|uv\s+pip|rm\b|chmod\b|chown\b|curl\b|wget\b|git\s+config|git\s+-c|"
-    r"ssh|scp|sftp|rsync|nc|ncat|socat|xdg-open)\b"
+    r"ssh|scp|sftp|rsync|nc|ncat|socat|xdg-open|"
+    r"pio\s+run\b[^\n]*\b(?:upload|flash|erase)\b|idf\.py\b[^\n]*\b(?:flash|erase[-_]flash)\b|"
+    r"arduino-cli\s+upload\b|esptool(?:\.py)?\b|avrdude\b|openocd\b|st-flash\b|dfu-util\b|stm32flash\b)\b"
 )
 
 _SAFE_READ_BASH_RE = re.compile(
     r"^\s*(?:pytest|python3?\s+-m\s+(?:pytest|unittest|py_compile)|ls|cat|head|tail|wc|find|"
-    r"git\s+(?:status|diff|log|show)|rg|grep|ruff\s+check|npm\s+test)\b"
+    r"git\s+(?:status|diff|log|show)|rg|grep|ruff\s+check|npm\s+test|"
+    r"pio\s+(?:test|check|run\b(?!.*(?:upload|flash|erase)))|idf\.py\s+build\b|"
+    r"arduino-cli\s+compile\b|colcon\s+(?:build|test)\b|cmake\s+--build\b|kicad-cli\s+(?:--version|erc|drc)\b)\b"
 )
 
 _MUTATING_BASH_RE = re.compile(
