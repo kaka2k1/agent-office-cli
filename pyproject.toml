@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-office-cli"
-version = "0.2.2"
+version = "0.2.3"
 description = "Security-first local LLM coding agent CLI with deterministic verification-and-commit harness (E4_LEAN)"
 readme = "README.md"
 requires-python = ">=3.10"

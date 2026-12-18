@@ -744,7 +744,7 @@ def _interactive_feedback(args: argparse.Namespace, session_id: str | None, comm
 _REPL_BUILTINS = {
     "/help": "Danh sách lệnh và cách dùng",
     "/models": "Liệt kê model Ollama và nạp gợi ý cho /model",
-    "/skills": "Các kỹ năng có thể dùng trong thư mục này",
+    "/skills": "Liệt kê/cài/xóa skill (/skills [install <url|owner/repo> [--global] | show <tên> | remove <tên>])",
     "/mcp": "Tên máy chủ MCP đã cấu hình",
     "/model [tên|auto]": "Xem hoặc chọn model cho phiên",
     "/agent <vai-trò> <việc>": "Chạy riêng một agent chỉ đọc trong phiên mới",
@@ -958,6 +958,68 @@ def _apply_slash_workflow(
             return (True, None)
         args.sandbox = rest
         print(f"[/sandbox] Đã chuyển sandbox sang `{args.sandbox}`.")
+        return (True, None)
+
+    if cmd == "/skills":
+        from orchestrator.cli_skills import (
+            discover_skills,
+            install_skill_from_source,
+            load_skill,
+            remove_installed_skill,
+            skills_index_text,
+        )
+        repo = Path(args.repo)
+        if not rest:
+            print(skills_index_text(discover_skills(repo)) or "(không có skill)")
+            return (True, None)
+        parts = rest.split()
+        sub = parts[0].lower()
+        sub_args = parts[1:]
+        global_flag = False
+        cleaned_args: list[str] = []
+        for tok in sub_args:
+            if tok in ("--global", "-g"):
+                global_flag = True
+            else:
+                cleaned_args.append(tok)
+        if sub in ("install", "add", "import"):
+            if not cleaned_args:
+                print("Cách dùng: /skills install <https-url | github-url | owner/repo[@skill|:path]> [--global]")
+                return (True, None)
+            try:
+                res = install_skill_from_source(repo, cleaned_args[0], global_install=global_flag)
+            except Exception as exc:
+                print(f"[/skills install] Lỗi: {exc}", file=sys.stderr)
+                return (True, None)
+            if not res.get("ok"):
+                print(f"[/skills install] Lỗi: {res.get('error')}", file=sys.stderr)
+            else:
+                print(
+                    f"[/skills install] Đã cài `{res['name']}` ({res['scope']}) -> {res['path']}\n"
+                    f"  Nguồn: {res['source_url']}"
+                )
+            return (True, None)
+        if sub in ("remove", "rm", "uninstall"):
+            if not cleaned_args:
+                print("Cách dùng: /skills remove <tên-skill> [--global]")
+                return (True, None)
+            res = remove_installed_skill(repo, cleaned_args[0], global_install=global_flag)
+            if not res.get("ok"):
+                print(f"[/skills remove] Lỗi: {res.get('error')}", file=sys.stderr)
+            else:
+                print(f"[/skills remove] Đã xóa `{res['name']}` ({res['scope']}): {res['removed']}")
+            return (True, None)
+        if sub == "show":
+            if not cleaned_args:
+                print("Cách dùng: /skills show <tên-skill>")
+                return (True, None)
+            try:
+                body = load_skill(discover_skills(repo), cleaned_args[0])
+                print(body)
+            except Exception as exc:
+                print(f"[/skills show] Lỗi: {exc}", file=sys.stderr)
+            return (True, None)
+        print("Cách dùng: /skills [install <url|owner/repo[@skill]> [--global] | show <tên> | remove <tên> [--global]]")
         return (True, None)
 
     if cmd == "/remember":

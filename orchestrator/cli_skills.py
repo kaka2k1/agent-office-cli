@@ -3,15 +3,25 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import yaml
 
 LOG = logging.getLogger(__name__)
 
 MAX_SKILL_CHARS = 20_000
+MAX_REMOTE_SKILL_BYTES = 100_000
+_SAFE_SKILL_SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+_GH_BLOB_RE = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/blob/([^/]+)/(.+)$")
+_GH_TREE_RE = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/tree/([^/]+)(?:/(.*))?$")
+_GH_REPO_RE = re.compile(r"^https://github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$")
+_SHORTHAND_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:([@:/])(.+))?$")
 
 _FRONTMATTER_CLOSE_RE = re.compile(r"^(?:---|\.\.\.)[ \t]*$")
 
@@ -177,12 +187,21 @@ def discover_skills(
     or user skill of the same name.
     """
     repo_path = Path(repo)
-    user_root = Path(user_skills_dir) if user_skills_dir is not None else (Path.home() / ".config" / "agent_office" / "skills")
-    roots = (
-        repo_path / ".agents" / "skills",
-        repo_path / ".claude" / "skills",
-        user_root,
-    )
+    if user_skills_dir is not None:
+        roots: tuple[Path, ...] = (
+            repo_path / ".agents" / "skills",
+            repo_path / ".claude" / "skills",
+            Path(user_skills_dir),
+        )
+    else:
+        home = Path.home()
+        roots = (
+            repo_path / ".agents" / "skills",
+            repo_path / ".claude" / "skills",
+            home / ".config" / "agent_office" / "skills",
+            home / ".agents" / "skills",
+            home / ".claude" / "skills",
+        )
 
     seen: dict[str, Skill] = {}
     for root in roots:
@@ -312,15 +331,249 @@ def load_skill(
     return body
 
 
+def _safe_skill_slug(name: str) -> str:
+    """Convert a skill name into a safe single-segment directory slug."""
+    slug = _SAFE_SKILL_SLUG_RE.sub("-", name.strip()).strip(".-")
+    if not slug or slug in {".", ".."}:
+        raise ValueError(f"Invalid skill name for directory: {name!r}")
+    return slug[:64]
+
+
+def resolve_skill_source_urls(source: str) -> list[str]:
+    """Resolve a URL, GitHub link, or `owner/repo[@skill|:path]` shorthand to candidate raw HTTPS URLs."""
+    src = (source or "").strip()
+    if not src:
+        raise ValueError("Skill source cannot be empty.")
+
+    if "://" in src:
+        parsed = urllib.parse.urlparse(src)
+        if parsed.scheme.lower() != "https":
+            raise ValueError("Only https:// URLs are allowed for remote skill installation.")
+        m = _GH_BLOB_RE.match(src)
+        if m:
+            owner, repo, branch, path = m.groups()
+            return [f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{path}"]
+        m = _GH_TREE_RE.match(src)
+        if m:
+            owner, repo, branch, subpath = m.groups()
+            sub = (subpath or "").strip("/")
+            rel = f"{sub}/SKILL.md" if sub else "SKILL.md"
+            return [f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{rel}"]
+        m = _GH_REPO_RE.match(src)
+        if m:
+            owner, repo = m.groups()
+            return [
+                f"https://raw.githubusercontent.com/{owner}/{repo}/main/SKILL.md",
+                f"https://raw.githubusercontent.com/{owner}/{repo}/master/SKILL.md",
+            ]
+        return [src]
+
+    m = _SHORTHAND_RE.match(src)
+    if not m:
+        raise ValueError(
+            "Unsupported skill source. Use an https:// URL, GitHub URL, "
+            "`owner/repo`, `owner/repo@skill-name`, or `owner/repo:path/to/skill`."
+        )
+    owner, repo, sep, tail = m.groups()
+    branches = ("main", "master")
+    candidates: list[str] = []
+    if not sep or not tail:
+        rel_paths = ("SKILL.md",)
+    elif sep == "@":
+        skill = tail.strip("/")
+        rel_paths = (
+            f"skills/{skill}/SKILL.md",
+            f".agents/skills/{skill}/SKILL.md",
+            f".claude/skills/{skill}/SKILL.md",
+            f"{skill}/SKILL.md",
+        )
+    else:
+        sub = tail.strip("/")
+        rel_paths = (sub,) if sub.lower().endswith(".md") else (f"{sub}/SKILL.md",)
+
+    for branch in branches:
+        for rel in rel_paths:
+            candidates.append(f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{rel}")
+    return candidates
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block redirects to non-HTTPS or SSRF-blocked URLs."""
+
+    def __init__(self, ssrf_checker: Callable[[str], bool]) -> None:
+        super().__init__()
+        self._ssrf_checker = ssrf_checker
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme.lower() != "https" or self._ssrf_checker(newurl):
+            raise urllib.error.URLError(f"Blocked unsafe redirect target: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch_remote_skill_text(
+    url: str,
+    *,
+    timeout: float = 15.0,
+    max_bytes: int = MAX_REMOTE_SKILL_BYTES,
+    ssrf_checker: Callable[[str], bool] | None = None,
+) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"Only https:// URLs are allowed: {url}")
+    if ssrf_checker is None:
+        from .cli_tools import is_ssrf_blocked_url as _default_ssrf
+
+        ssrf_checker = _default_ssrf
+    if ssrf_checker(url):
+        raise ValueError(f"Blocked private/local URL (SSRF guard): {url}")
+
+    opener = urllib.request.build_opener(_SafeRedirectHandler(ssrf_checker))
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "agent-office-cli/skill-installer"},
+    )
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"Remote SKILL.md exceeds size limit ({max_bytes} bytes).")
+    return raw.decode("utf-8")
+
+
+def install_skill_from_source(
+    repo: str | Path,
+    source: str,
+    *,
+    global_install: bool = False,
+    user_skills_dir: str | Path | None = None,
+    fetcher: Callable[[str], str] | None = None,
+    ssrf_checker: Callable[[str], bool] | None = None,
+) -> dict[str, Any]:
+    """Download, validate, and install a remote SKILL.md into repo or user skills dir."""
+    urls = resolve_skill_source_urls(source)
+    raw_text: str | None = None
+    used_url: str | None = None
+    last_err: str = "no candidate URLs"
+
+    for url in urls:
+        try:
+            if fetcher is not None:
+                if ssrf_checker is not None and ssrf_checker(url):
+                    raise ValueError(f"Blocked private/local URL (SSRF guard): {url}")
+                raw_text = fetcher(url)
+            else:
+                raw_text = _fetch_remote_skill_text(url, ssrf_checker=ssrf_checker)
+            used_url = url
+            break
+        except ValueError:
+            raise
+        except Exception as exc:
+            last_err = f"{url}: {exc}"
+            continue
+
+    if raw_text is None or used_url is None:
+        return {"ok": False, "error": f"Failed to fetch SKILL.md ({last_err})"}
+
+    try:
+        meta, _body = _split_frontmatter(raw_text)
+    except (yaml.YAMLError, ValueError) as exc:
+        return {"ok": False, "error": f"Invalid SKILL.md frontmatter from {used_url}: {exc}"}
+
+    name = meta["name"].strip()
+    description = meta["description"].strip()
+    slug = _safe_skill_slug(name)
+
+    if global_install:
+        target_root = (
+            Path(user_skills_dir)
+            if user_skills_dir is not None
+            else (Path.home() / ".config" / "agent_office" / "skills")
+        )
+        scope = "global"
+    else:
+        target_root = Path(repo) / ".agents" / "skills"
+        scope = "repo"
+
+    target_root.mkdir(parents=True, exist_ok=True)
+    root_resolved = target_root.resolve()
+    dest_dir = (root_resolved / slug).resolve()
+    if not dest_dir.is_relative_to(root_resolved) or dest_dir == root_resolved:
+        return {"ok": False, "error": f"Blocked unsafe skill install path: {dest_dir}"}
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_md = dest_dir / "SKILL.md"
+    dest_md.write_text(raw_text, encoding="utf-8")
+    return {
+        "ok": True,
+        "name": name,
+        "description": description,
+        "slug": slug,
+        "scope": scope,
+        "path": str(dest_md),
+        "source_url": used_url,
+    }
+
+
+def remove_installed_skill(
+    repo: str | Path,
+    name: str,
+    *,
+    global_install: bool = False,
+    user_skills_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Remove an installed skill by name from repo `.agents/skills` or user skills dir."""
+    target_name = (name or "").strip()
+    if not target_name:
+        return {"ok": False, "error": "Skill name is required."}
+
+    if global_install:
+        target_root = (
+            Path(user_skills_dir)
+            if user_skills_dir is not None
+            else (Path.home() / ".config" / "agent_office" / "skills")
+        )
+        scope = "global"
+    else:
+        target_root = Path(repo) / ".agents" / "skills"
+        scope = "repo"
+
+    if not target_root.is_dir():
+        return {"ok": False, "error": f"No skills installed in {scope} directory ({target_root})."}
+
+    root_resolved = target_root.resolve()
+    for entry in sorted(target_root.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir() or entry.is_symlink():
+            continue
+        skill_md = entry / "SKILL.md"
+        if not skill_md.is_file():
+            continue
+        resolved_dir = _resolve_within_root(entry, root_resolved)
+        if resolved_dir is None:
+            continue
+        try:
+            meta, _ = _split_frontmatter(skill_md.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if meta["name"].strip() == target_name or entry.name == target_name:
+            shutil.rmtree(resolved_dir)
+            return {"ok": True, "name": meta["name"].strip(), "scope": scope, "removed": str(resolved_dir)}
+
+    return {"ok": False, "error": f"Skill {target_name!r} not found in {scope} skills ({target_root})."}
+
+
 __all__ = [
     "BUILTIN_DOMAIN_SKILLS",
+    "MAX_REMOTE_SKILL_BYTES",
     "MAX_SKILL_CHARS",
     "SKILL_TOOL_SCHEMA",
     "SKILL_TOOL_SPEC",
     "Skill",
     "SkillNotFoundError",
     "discover_skills",
+    "install_skill_from_source",
     "list_builtin_skills",
     "load_skill",
+    "remove_installed_skill",
+    "resolve_skill_source_urls",
     "skills_index_text",
 ]
