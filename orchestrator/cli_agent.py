@@ -1879,7 +1879,11 @@ class CliAgentRunner:
 
         # Tier 3 Full Autonomous Agent Loop
         from .cli_commands import agents_index_text, discover_agents, extract_mentions, load_memory
+        from .cli_memory import MemoryStore
         memory_block, self._loaded_memory = load_memory(self.repo, max_chars=12000)
+        auto_mem = MemoryStore.for_repo(self.repo).prompt_block(limit=20)
+        if auto_mem:
+            memory_block = (memory_block + "\n\n" + auto_mem).strip() if memory_block else auto_mem
         att_block = format_untrusted_attachments(
             [{"name": a.name, "kind": a.kind, "extracted_text": a.extracted_text} for a in attachments]
         )

@@ -306,6 +306,15 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         },
         "additionalProperties": False,
     },
+    "repo_map": {
+        "type": "object",
+        "properties": {
+            "subdir": {"type": "string", "description": "optional relative subdirectory"},
+            "query": {"type": "string", "description": "optional keywords to prioritize matching files"},
+            "max_files": {"type": "integer", "minimum": 5, "maximum": 120},
+        },
+        "additionalProperties": False,
+    },
     "list_files": {
         "type": "object",
         "properties": {
@@ -654,6 +663,7 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
 TOOL_DESCRIPTIONS: dict[str, str] = {
     "glob": "Find files matching a glob pattern inside the repository.",
     "ls": "List files and directories inside the repository.",
+    "repo_map": "Fast 1-call AST symbol map of repository files (classes/functions) to orient quickly in large codebases.",
     "grep": "Search regex patterns across repository files with optional context.",
     "read_file": "Read text/code line ranges, PDFs, or images (must read before editing).",
     "office_search_read": "Read or search structured content in DOCX, XLSX, PPTX, PDF, CSV, or IPYNB files.",
@@ -684,6 +694,7 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
 _CANONICAL_TOOLS: tuple[str, ...] = (
     "glob",
     "ls",
+    "repo_map",
     "grep",
     "read_file",
     "office_search_read",
@@ -3941,6 +3952,16 @@ def _tool_skill(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]
     return {"ok": True, "name": args.get("name"), "content": body}
 
 
+def _tool_repo_map(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
+    from .cli_repomap import build_repo_map
+    return build_repo_map(
+        state.repo,
+        subdir=str(args.get("subdir") or ""),
+        query=str(args.get("query") or ""),
+        max_files=int(args.get("max_files") or 60),
+    )
+
+
 def _tool_browser_action(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
     from .cli_computer import run_browser_action
     return run_browser_action(state, args, is_ssrf_blocked_url)
@@ -3955,6 +3976,7 @@ _TOOL_HANDLERS: dict[str, Callable[[ToolSessionState, dict[str, Any]], dict[str,
     "glob": _tool_glob,
     "ls": _tool_ls,
     "list_files": _tool_ls,
+    "repo_map": _tool_repo_map,
     "grep": _tool_grep,
     "search": _tool_grep,
     "read_file": _tool_read_file,

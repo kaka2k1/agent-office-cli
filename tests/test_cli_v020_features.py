@@ -154,3 +154,25 @@ def test_memory_store_and_new_slash_commands(tmp_path: Path):
     assert cli._apply_slash_workflow(a, "/rewind")[0]
     assert cli._apply_slash_workflow(a, "/schedule list")[0]
     assert cli._apply_slash_workflow(a, "/bg list")[0]
+    assert cli._apply_slash_workflow(a, "/map")[0]
+
+
+def test_repo_map_and_edit_pace_nudge(tmp_path: Path):
+    from orchestrator.cli_repomap import build_repo_map, edit_pace_nudge
+    from orchestrator.cli_tools import dispatch_cli_tool
+
+    (tmp_path / "billing.py").write_text("class Invoice:\n    def total(self): return 0\ndef compute_tax(): pass\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("# Demo\n", encoding="utf-8")
+    res = build_repo_map(tmp_path, query="billing")
+    assert res["ok"] and res["files_shown"] >= 2
+    assert "billing.py: class Invoice(total), def compute_tax" in res["map"]
+
+    st = ToolSessionState(repo=tmp_path)
+    tr = dispatch_cli_tool(st, "repo_map", {"query": "billing"})
+    assert tr["ok"] and "Invoice" in tr["map"]
+
+    assert edit_pace_nudge(5, 25, 0) is None
+    assert edit_pace_nudge(15, 25, 1) is None
+    assert edit_pace_nudge(15, 25, 0, read_only=True) is None
+    nudge = edit_pace_nudge(15, 25, 0)
+    assert nudge is not None and "15/25" in nudge

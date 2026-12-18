@@ -269,7 +269,12 @@ def show_diff(repo):
             return
         print("Đã stage" if cached else "Chưa stage")
         text = result.stdout[:16000]
-        print("".join(c for c in text if c.isprintable() or c in "\n\t") or "(trống)")
+        cleaned = "".join(c for c in text if c.isprintable() or c in "\n\t")
+        if cleaned:
+            from .cli_ui import colorize_unified_diff
+            print(colorize_unified_diff(cleaned))
+        else:
+            print("(trống)")
         if len(result.stdout) > len(text):
             print("… Xem phần còn lại bằng git diff.")
 

@@ -778,6 +778,7 @@ _REPL_BUILTINS = {
     "/bg <start|list|status|kill>": "Chạy và quản lý tác vụ nền theo PID",
     "/schedule <add|list|cancel>": "Đặt hẹn giờ nhắc tự động trong phiên REPL",
     "/pr-review [base_ref]": "Rà soát PR diff chỉ đọc so với nhánh/commit gốc (mặc định HEAD~1)",
+    "/map [từ khoá]": "In bản đồ tệp & biểu tượng AST của kho mã (nhanh, 1 lệnh)",
     "/status": "Xem trạng thái phiên (mode, permission, sandbox, version)",
     "/doctor": "Kiểm tra môi trường, sandbox và kết nối LLM",
     "/update [--check]": "Kiểm tra hoặc cập nhật phiên bản mới (xác minh SHA-256)",
@@ -1057,6 +1058,16 @@ def _apply_slash_workflow(
                 print("Không có lịch hẹn nào. Dùng: /schedule add <giây> <lời nhắc>")
             for j in jobs:
                 print(f"  {j['job_id']}  {j['delay_s']}s  fired={j['fired']}  cancelled={j['cancelled']}  {j['prompt']}")
+        return (True, None)
+
+    if cmd == "/map":
+        from orchestrator.cli_repomap import build_repo_map
+        res = build_repo_map(Path(args.repo), query=rest.strip())
+        if res.get("ok"):
+            print(f"[/map] {res['files_shown']}/{res['total_scanned']} tệp:")
+            print(res["map"] or "(trống)")
+        else:
+            print(f"[/map] Lỗi: {res.get('error')}")
         return (True, None)
 
     if cmd == "/pr-review":
