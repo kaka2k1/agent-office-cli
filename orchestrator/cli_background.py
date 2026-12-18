@@ -100,9 +100,11 @@ class ScheduledJob:
     delay_s: float
     prompt: str
     repeat: bool = False
+    max_iterations: int | None = None
     created_at: float = field(default_factory=time.time)
     fired: int = 0
     cancelled: bool = False
+    completed: bool = False
     _timer: threading.Timer | None = field(default=None, repr=False)
 
 
@@ -112,17 +114,38 @@ class ReplScheduler:
     def __init__(self, on_fire: Callable[[ScheduledJob], None] | None = None) -> None:
         self.jobs: dict[str, ScheduledJob] = {}
         self.pending_prompts: list[str] = []
+        self._pending_items: list[tuple[str, str]] = []
         self._on_fire = on_fire
         self._seq = 0
         self._lock = threading.Lock()
+        self._wake_event = threading.Event()
 
-    def add(self, delay_s: float, prompt: str, *, repeat: bool = False) -> ScheduledJob:
+    def add(
+        self,
+        delay_s: float,
+        prompt: str,
+        *,
+        repeat: bool = False,
+        max_iterations: int | None = None,
+    ) -> ScheduledJob:
         if delay_s <= 0:
             raise ValueError("delay_s must be > 0")
+        if not str(prompt or "").strip():
+            raise ValueError("prompt must not be empty")
+        if max_iterations is not None:
+            max_iterations = int(max_iterations)
+            if max_iterations < 1:
+                raise ValueError("max_iterations must be >= 1")
         with self._lock:
             self._seq += 1
             jid = f"sched-{self._seq}"
-            job = ScheduledJob(job_id=jid, delay_s=float(delay_s), prompt=prompt, repeat=repeat)
+            job = ScheduledJob(
+                job_id=jid,
+                delay_s=float(delay_s),
+                prompt=str(prompt).strip(),
+                repeat=bool(repeat),
+                max_iterations=max_iterations,
+            )
             self.jobs[jid] = job
             self._arm(job)
             return job
@@ -130,12 +153,19 @@ class ReplScheduler:
     def _arm(self, job: ScheduledJob) -> None:
         def _trigger():
             with self._lock:
-                if job.cancelled:
+                if job.cancelled or job.completed:
                     return
                 job.fired += 1
                 self.pending_prompts.append(job.prompt)
-                if job.repeat:
+                self._pending_items.append((job.job_id, job.prompt))
+                self._wake_event.set()
+                can_repeat = job.repeat and (
+                    job.max_iterations is None or job.fired < job.max_iterations
+                )
+                if can_repeat:
                     self._arm(job)
+                else:
+                    job.completed = True
             if self._on_fire:
                 self._on_fire(job)
 
@@ -143,6 +173,27 @@ class ReplScheduler:
         t.daemon = True
         job._timer = t
         t.start()
+
+    def has_due(self) -> bool:
+        with self._lock:
+            return bool(self._pending_items)
+
+    def has_active_jobs(self) -> bool:
+        with self._lock:
+            return any(not j.cancelled and not j.completed for j in self.jobs.values())
+
+    def pop_due(self) -> list[tuple[str, str]]:
+        """Drain and return all fired (job_id, prompt) pairs in FIFO order."""
+        with self._lock:
+            items = list(self._pending_items)
+            self._pending_items.clear()
+            self.pending_prompts.clear()
+            self._wake_event.clear()
+            return items
+
+    def wait_for_due(self, timeout: float = 0.5) -> bool:
+        """Block up to timeout seconds until at least one scheduled job fires."""
+        return self._wake_event.wait(timeout=timeout)
 
     def cancel(self, job_id: str) -> bool:
         with self._lock:
@@ -154,6 +205,17 @@ class ReplScheduler:
                 job._timer.cancel()
             return True
 
+    def cancel_all(self) -> int:
+        with self._lock:
+            count = 0
+            for job in self.jobs.values():
+                if not job.cancelled and not job.completed:
+                    count += 1
+                job.cancelled = True
+                if job._timer:
+                    job._timer.cancel()
+            return count
+
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
             return [
@@ -161,9 +223,28 @@ class ReplScheduler:
                     "job_id": j.job_id,
                     "delay_s": j.delay_s,
                     "repeat": j.repeat,
+                    "max_iterations": j.max_iterations,
                     "fired": j.fired,
                     "cancelled": j.cancelled,
+                    "completed": j.completed,
                     "prompt": j.prompt[:120],
                 }
                 for j in self.jobs.values()
             ]
+
+
+_ACTIVE_SCHEDULER_LOCK = threading.Lock()
+_ACTIVE_SCHEDULER: ReplScheduler | None = None
+
+
+def set_active_scheduler(scheduler: ReplScheduler | None) -> None:
+    """Register or clear the process-wide REPL scheduler so the LLM `schedule` tool can access it."""
+    global _ACTIVE_SCHEDULER
+    with _ACTIVE_SCHEDULER_LOCK:
+        _ACTIVE_SCHEDULER = scheduler
+
+
+def get_active_scheduler() -> ReplScheduler | None:
+    """Return the active REPL scheduler if running inside an interactive session."""
+    with _ACTIVE_SCHEDULER_LOCK:
+        return _ACTIVE_SCHEDULER

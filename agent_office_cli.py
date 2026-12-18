@@ -1243,29 +1243,43 @@ def _apply_slash_workflow(
         return (True, None)
 
     if cmd == "/schedule":
-        from orchestrator.cli_background import ReplScheduler
-        sched = getattr(args, "_scheduler", None)
+        from orchestrator.cli_background import ReplScheduler, get_active_scheduler, set_active_scheduler
+        sched = getattr(args, "_scheduler", None) or get_active_scheduler()
         if sched is None:
             sched = ReplScheduler()
-            args._scheduler = sched
+            set_active_scheduler(sched)
+        args._scheduler = sched
         parts = rest.split(maxsplit=2)
         sub = parts[0].lower() if parts else "list"
-        if sub == "add" and len(parts) == 3:
+        if sub in ("add", "repeat", "every") and len(parts) == 3:
             try:
                 sec = float(parts[1])
-                job = sched.add(sec, parts[2])
-                print(f"[/schedule] Đã đặt {job.job_id} sau {sec:.0f}s: {job.prompt}")
+                body = parts[2].strip()
+                max_iter: int | None = None
+                if body.lower().startswith("max="):
+                    tok, _, rest_body = body.partition(" ")
+                    max_iter = int(tok.split("=", 1)[1])
+                    body = rest_body.strip()
+                repeat = sub in ("repeat", "every")
+                job = sched.add(sec, body, repeat=repeat, max_iterations=max_iter)
+                mode_s = f"lặp mỗi {sec:.0f}s" + (f" (tối đa {max_iter} lần)" if max_iter else "") if repeat else f"sau {sec:.0f}s"
+                print(f"[/schedule] Đã đặt {job.job_id} ({mode_s}): {job.prompt}")
             except ValueError as exc:
                 print(f"[/schedule] Lỗi: {exc}")
         elif sub == "cancel" and len(parts) >= 2:
             ok = sched.cancel(parts[1])
             print(f"[/schedule] {'Đã huỷ' if ok else 'Không tìm thấy'} {parts[1]}.")
+        elif sub in ("clear", "cancel_all"):
+            n = sched.cancel_all()
+            print(f"[/schedule] Đã huỷ {n} lịch hẹn đang chạy.")
         else:
             jobs = sched.list_jobs()
             if not jobs:
-                print("Không có lịch hẹn nào. Dùng: /schedule add <giây> <lời nhắc>")
+                print("Không có lịch hẹn nào. Dùng: /schedule add <giây> <lời nhắc> | /schedule repeat <giây> [max=N] <lời nhắc>")
             for j in jobs:
-                print(f"  {j['job_id']}  {j['delay_s']}s  fired={j['fired']}  cancelled={j['cancelled']}  {j['prompt']}")
+                rep_s = f"repeat(max={j['max_iterations'] or '∞'})" if j["repeat"] else "once"
+                st_s = "CANCELLED" if j["cancelled"] else ("DONE" if j.get("completed") else "ACTIVE")
+                print(f"  {j['job_id']}  {j['delay_s']:.0f}s  {rep_s}  {st_s}  fired={j['fired']}  {j['prompt']}")
         return (True, None)
 
     if cmd == "/map":
@@ -1467,23 +1481,52 @@ def _repl_info(args: argparse.Namespace, command: str) -> bool:
 def _run_interactive(args: argparse.Namespace) -> int:
     """Claude Code-like REPL: follow-up lines continue the same session (resume) until /clear; slash commands."""
     from orchestrator.cli_commands import discover_commands, expand_command
+    from collections import deque
+    import select
+    from orchestrator.cli_background import ReplScheduler, set_active_scheduler
     from orchestrator.cli_repl import input_reader, load_current, match_sessions, session_info, sessions, show_sessions
     _print_repl_banner(args)
     read_line = input_reader(args, _REPL_BUILTINS)
+    sched = getattr(args, "_scheduler", None) or ReplScheduler()
+    args._scheduler = sched
+    set_active_scheduler(sched)
+    queued_due: deque[tuple[str, str]] = deque()
     last_session: str | None = None
     _LAST_TURN.clear()
     recent_turns = {}
     history: list[tuple[str, bool]] = []
     pending_compact = False
     task_index = 0
-    while True:
-        try:
-            line = read_line().strip()
-        except EOFError:
-            break
-        except KeyboardInterrupt:
-            print("\nĐã hủy dòng. Gõ /quit để thoát.")
-            continue
+    try:
+      while True:
+        for _item in sched.pop_due():
+            queued_due.append(_item)
+        if queued_due:
+            _jid, line = queued_due.popleft()
+            if not args.json:
+                print(f"\n[schedule:{_jid}] Tự động chạy kiểm tra: {line[:140]}")
+        else:
+            if sched.has_active_jobs() and sys.stdin is not None and sys.stdin.isatty():
+                _woke = False
+                while sched.has_active_jobs():
+                    if sched.has_due():
+                        _woke = True
+                        break
+                    try:
+                        _r, _, _ = select.select([sys.stdin], [], [], 0.5)
+                        if _r:
+                            break
+                    except (OSError, ValueError, TypeError):
+                        break
+                if _woke:
+                    continue
+            try:
+                line = read_line().strip()
+            except EOFError:
+                break
+            except KeyboardInterrupt:
+                print("\nĐã hủy dòng. Gõ /quit để thoát.")
+                continue
         if not line:
             continue
         if line in ("/sessions", "/context", "/cost", "/usage", "/usage json", "/tasks"):
@@ -1631,6 +1674,9 @@ def _run_interactive(args: argparse.Namespace) -> int:
                 _interactive_feedback(args, last_session, "/like")
             elif rating in {"d", "dislike"}:
                 _interactive_feedback(args, last_session, "/dislike")
+    finally:
+        sched.cancel_all()
+        set_active_scheduler(None)
     return 0
 
 

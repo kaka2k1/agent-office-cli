@@ -647,6 +647,19 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "required": ["name"],
         "additionalProperties": False,
     },
+    "schedule": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["add", "list", "cancel", "cancel_all"]},
+            "delay_s": {"type": "number", "exclusiveMinimum": 0},
+            "prompt": {"type": "string", "minLength": 1},
+            "repeat": {"type": "boolean"},
+            "max_iterations": {"type": "integer", "minimum": 1},
+            "job_id": {"type": "string", "minLength": 1},
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    },
     "finish": {
         "type": "object",
         "properties": {
@@ -688,6 +701,7 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "ask_user": "Ask the user a clarifying question.",
     "mcp_bridge": "Invoke an external MCP tool via configured bridge.",
     "skill": "Load the full instructions of a project/user skill listed in <skills> by name.",
+    "schedule": "Schedule an automated one-shot or recurring check-in timer (add/list/cancel/cancel_all) that wakes up the agent in REPL mode with a prompt (supports repeat and max_iterations).",
     "finish": "Complete the task with summary and verification details.",
 }
 
@@ -719,6 +733,7 @@ _CANONICAL_TOOLS: tuple[str, ...] = (
     "ask_user",
     "mcp_bridge",
     "skill",
+    "schedule",
     "finish",
 )
 
@@ -3976,6 +3991,59 @@ def _tool_computer_action(state: ToolSessionState, args: dict[str, Any]) -> dict
     return run_computer_action(state, args)
 
 
+def _tool_schedule(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
+    from .cli_background import ReplScheduler, get_active_scheduler
+
+    active = get_active_scheduler()
+    if active is not None:
+        sched = active
+    else:
+        sched = getattr(state, "_local_scheduler", None)
+        if sched is None:
+            sched = ReplScheduler()
+            setattr(state, "_local_scheduler", sched)
+
+    action = str(args.get("action") or "").strip().lower()
+    if action == "add":
+        delay_raw = args.get("delay_s")
+        prompt = str(args.get("prompt") or "").strip()
+        if delay_raw is None or not prompt:
+            return {"ok": False, "error": "schedule add requires delay_s (> 0) and non-empty prompt."}
+        repeat = bool(args.get("repeat", False))
+        max_iter = args.get("max_iterations")
+        try:
+            job = sched.add(
+                float(delay_raw),
+                prompt,
+                repeat=repeat,
+                max_iterations=int(max_iter) if max_iter is not None else None,
+            )
+        except ValueError as exc:
+            return {"ok": False, "error": f"schedule add: {exc}"}
+        return {
+            "ok": True,
+            "action": "add",
+            "job_id": job.job_id,
+            "delay_s": job.delay_s,
+            "repeat": job.repeat,
+            "max_iterations": job.max_iterations,
+            "in_repl": active is not None,
+            "prompt": job.prompt,
+        }
+    if action == "list":
+        return {"ok": True, "action": "list", "in_repl": active is not None, "jobs": sched.list_jobs()}
+    if action == "cancel":
+        jid = str(args.get("job_id") or "").strip()
+        if not jid:
+            return {"ok": False, "error": "schedule cancel requires job_id."}
+        ok = sched.cancel(jid)
+        return {"ok": ok, "action": "cancel", "job_id": jid}
+    if action == "cancel_all":
+        n = sched.cancel_all()
+        return {"ok": True, "action": "cancel_all", "cancelled_count": n}
+    return {"ok": False, "error": f"Unknown schedule action: {action}"}
+
+
 _TOOL_HANDLERS: dict[str, Callable[[ToolSessionState, dict[str, Any]], dict[str, Any]]] = {
     "glob": _tool_glob,
     "ls": _tool_ls,
@@ -4009,6 +4077,7 @@ _TOOL_HANDLERS: dict[str, Callable[[ToolSessionState, dict[str, Any]], dict[str,
     "ask_user": _tool_ask_user,
     "mcp_bridge": _tool_mcp_bridge,
     "skill": _tool_skill,
+    "schedule": _tool_schedule,
     "finish": _tool_finish,
 }
 
