@@ -33,6 +33,7 @@ from .attachments import ExtractedAttachment, parse_chat_attachments
 from .cli_sessions import CliSessionStore, SessionBusyError, SessionNotFoundError
 from .cli_e4_protocol import E4ProtocolController, ProbeReport, e4_protocol_enabled, run_deterministic_probes
 from .cli_settings import PERMISSION_MODES, evaluate_permission, load_settings, run_hooks
+from . import cli_rule_recheck as _rule_recheck
 from .cli_tools import _rel_posix as _tools_rel_posix, _safe_repo_path as _tools_safe_path
 from .cli_tools import run_safe_git
 from .cli_spec import (E4_MAX_EXAMPLES, coverage_gaps, current_files, extract_examples, extract_requirements, fail_before_fix,
@@ -2654,6 +2655,15 @@ class CliAgentRunner:
                         json.dumps({"ok": False, "error": f"Chế độ {self.cfg.name} yêu cầu điền trường `self_review`."}, ensure_ascii=False),
                         False,
                     )
+                if (_rule_recheck.enabled() and not self.cfg.self_review and state.files_edited
+                        and not self.__dict__.get("_rule_recheck_done") and turns_left_now >= 2):
+                    # matrix r15: low/medium misses were outputs meeting most stated rules but not all (see module doc)
+                    rr_msg = _rule_recheck.recheck_message(goal)
+                    if rr_msg:
+                        self._rule_recheck_done = True
+                        self._emit_step("[rule-recheck] first finish sent back once to re-check every stated rule")
+                        return (False, json.dumps({"ok": False, "rule_recheck": True, "error": rr_msg},
+                                                  ensure_ascii=False)[:4000], False)
                 unread = self._unread_named_files(goal, state, sub_agent_runs)
                 if unread:
                     # READ_ONLY completion evidence: files the task names and that exist must have been read

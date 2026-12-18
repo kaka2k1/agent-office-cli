@@ -14,6 +14,50 @@ from pathlib import Path
 from .cli_commands import discover_agents, discover_commands
 from .cli_sessions import CliSessionStore, SessionNotFoundError
 
+PERMISSION_CYCLE: tuple[str, ...] = ("default", "acceptEdits", "plan", "bypassPermissions")
+PERMISSION_LABELS: dict[str, str] = {
+    "default": "ask",
+    "acceptEdits": "accept edits",
+    "plan": "plan",
+    "bypassPermissions": "auto",
+}
+PERMISSION_ALIASES: dict[str, str] = {
+    "ask": "default",
+    "default": "default",
+    "accept": "acceptEdits",
+    "acceptedits": "acceptEdits",
+    "accept-edits": "acceptEdits",
+    "plan": "plan",
+    "auto": "bypassPermissions",
+    "bypass": "bypassPermissions",
+    "bypasspermissions": "bypassPermissions",
+}
+
+
+def resolve_permission_mode(value: str | None) -> str | None:
+    if not value:
+        return None
+    return PERMISSION_ALIASES.get(value.strip().lower())
+
+
+def permission_mode_label(mode: str | None) -> str:
+    return PERMISSION_LABELS.get(mode or "default", str(mode or "ask"))
+
+
+def cycle_permission_mode(args) -> tuple[str, str]:
+    """Advance args.permission_mode through default -> acceptEdits -> plan -> bypassPermissions."""
+    cur = getattr(args, "permission_mode", None) or "default"
+    idx = PERMISSION_CYCLE.index(cur) if cur in PERMISSION_CYCLE else -1
+    nxt = PERMISSION_CYCLE[(idx + 1) % len(PERMISSION_CYCLE)]
+    args.permission_mode = nxt
+    return nxt, permission_mode_label(nxt)
+
+
+def toolbar_text(args) -> str:
+    badge = permission_mode_label(getattr(args, "permission_mode", None))
+    effort = getattr(args, "model_effort", "auto")
+    return f" [{badge}] · {args.mode} · effort {effort} · Shift+Tab đổi chế độ · / lệnh · @ tệp · ↑↓ chọn · Tab điền"
+
 
 def clean(value):
     return " ".join("".join(ch if ch.isprintable() else " " for ch in str(value)).split())
@@ -346,6 +390,11 @@ def input_reader(args, builtins):
             buf.insert_text("/")
         buf.start_completion(select_first=False)
 
+    @keys.add("s-tab")
+    def switch_mode(event):
+        cycle_permission_mode(args)
+        event.app.invalidate()
+
     @keys.add("tab")
     def fill(event):
         buf = event.current_buffer
@@ -379,7 +428,7 @@ def input_reader(args, builtins):
     session = PromptSession(
         completer=Commands(), complete_while_typing=True, key_bindings=keys,
         reserve_space_for_menu=9, enable_history_search=False, mouse_support=False,
-        bottom_toolbar=lambda: f" {args.mode} · effort {args.model_effort} · / lệnh · @ tệp · ↑↓ chọn · Tab điền · Esc đóng",
+        bottom_toolbar=lambda: toolbar_text(args),
         style=Style.from_dict({"prompt": "bold ansicyan", "completion-menu.completion.current": "bg:ansicyan ansiblack bold"}),
     )
     session.app.ttimeoutlen = 0.08

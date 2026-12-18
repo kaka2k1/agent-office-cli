@@ -762,6 +762,7 @@ _REPL_BUILTINS = {
     "/effort <auto|low|medium|high|xhigh>": "Chọn mức suy luận của model chính",
     "/sub-agent-effort <auto|inherit|low|medium|high|xhigh>": "Chọn mức suy luận của agent con",
     "/mode <low|medium|high|xhigh>": "Đổi độ sâu suy luận trong phiên hiện tại",
+    "/perm <ask|accept|plan|auto>": "Đổi chế độ quyền (hoặc bấm Shift+Tab trong phiên)",
     "/sandbox <bwrap|auto|off>": "Xem hoặc đổi chế độ sandbox",
     "/web <on|off|câu hỏi>": "Bật/tắt tìm kiếm web (web_search + web_fetch) hoặc hỏi có trích nguồn",
     "/status": "Xem trạng thái phiên (mode, permission, sandbox, version)",
@@ -914,6 +915,17 @@ def _apply_slash_workflow(
             setattr(args, attr, rest)
         print(f"[{cmd}] {getattr(args, attr, 'auto')} (chọn {', '.join(choices)})")
         return True, None
+
+    if cmd == "/perm":
+        from orchestrator.cli_repl import permission_mode_label, resolve_permission_mode
+        resolved = resolve_permission_mode(rest)
+        if not resolved:
+            cur = permission_mode_label(args.permission_mode)
+            print(f"Chế độ quyền hiện tại: {cur} ({args.permission_mode or 'default'}). Chọn: ask | accept | plan | auto (hoặc bấm Shift+Tab).")
+            return (True, None)
+        args.permission_mode = resolved
+        print(f"[/perm] Đã chuyển chế độ quyền sang `{permission_mode_label(resolved)}` ({resolved}).")
+        return (True, None)
 
     if cmd == "/mode":
         valid = ("low", "medium", "high", "xhigh")
