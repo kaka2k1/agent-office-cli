@@ -185,6 +185,8 @@ class ToolSessionState:
     plan_recorded: dict | None = None
     todos: list[dict] = field(default_factory=list)
     allow_web: bool = field(default_factory=_default_allow_web)
+    allow_computer: bool = field(default_factory=lambda: os.environ.get("AO_ALLOW_COMPUTER", "0").strip() == "1")
+    computer_runtime: Any = None
     bg_processes: dict[str, dict] = field(default_factory=dict)
     pending_reminders: list[str] = field(default_factory=list)   # one-shot system reminders for the next model turn
     read_deny_globs: list[str] = field(default_factory=list)     # settings `Read(glob)` deny rules, also enforced in bash
@@ -523,6 +525,38 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "required": ["url"],
         "additionalProperties": False,
     },
+    # Group 4b: Computer Use & Playwright Web Control (opt-in)
+    "browser_action": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["open", "snapshot", "click", "fill", "press", "scroll", "screenshot", "eval_text", "close"]},
+            "url": {"type": "string"},
+            "selector": {"type": "string"},
+            "text": {"type": "string"},
+            "key": {"type": "string"},
+            "delta_y": {"type": "integer", "minimum": -5000, "maximum": 5000},
+            "path": {"type": "string"},
+            "full_page": {"type": "boolean"},
+            "wait_ms": {"type": "integer", "minimum": 0, "maximum": 15000},
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    },
+    "computer_action": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["screenshot", "click", "double_click", "right_click", "move", "type", "key", "scroll", "window_list"]},
+            "x": {"type": "integer", "minimum": 0, "maximum": 10000},
+            "y": {"type": "integer", "minimum": 0, "maximum": 10000},
+            "text": {"type": "string"},
+            "key": {"type": "string"},
+            "delta": {"type": "integer", "minimum": -20, "maximum": 20},
+            "path": {"type": "string"},
+            "display": {"type": "string"},
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    },
     # Group 5: Planning, State, Sub-Agents, Clarification
     "todo_write": {
         "type": "object",
@@ -627,6 +661,8 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "git_checkpoint": "Inspect git status/diff or create/restore checkpoints (with .ao_checkpoints fallback).",
     "web_search": "Search the web; returns title, real URL and snippet per result (only when allow_web=True). Follow up with web_fetch.",
     "web_fetch": "Fetch a public HTTP/HTTPS URL with SSRF protection (only when allow_web=True).",
+    "browser_action": "Control a Playwright Chromium browser (open, snapshot interactive DOM, click, fill, press, scroll, screenshot, eval_text, close; only when allow_computer=True).",
+    "computer_action": "Desktop GUI Computer Use on Linux (screenshot, click, double_click, right_click, move, type, key, scroll, window_list; only when allow_computer=True).",
     "todo_write": "Update the structured task checklist.",
     "enter_plan_mode": "Enter read-only planning mode before mutating files.",
     "exit_plan_mode": "Exit planning mode to resume editing.",
@@ -655,6 +691,8 @@ _CANONICAL_TOOLS: tuple[str, ...] = (
     "git_checkpoint",
     "web_search",
     "web_fetch",
+    "browser_action",
+    "computer_action",
     "todo_write",
     "enter_plan_mode",
     "exit_plan_mode",
@@ -667,12 +705,14 @@ _CANONICAL_TOOLS: tuple[str, ...] = (
 )
 
 
-def get_tool_specs(mode: str = "medium", allow_web: bool = False) -> list[dict[str, Any]]:
-    """Return OpenAI/Ollama function tool specs filtered by mode and allow_web."""
+def get_tool_specs(mode: str = "medium", allow_web: bool = False, allow_computer: bool = False) -> list[dict[str, Any]]:
+    """Return OpenAI/Ollama function tool specs filtered by mode, allow_web, and allow_computer."""
     _mode = (mode or "medium").strip().lower()
     specs: list[dict[str, Any]] = []
     for name in _CANONICAL_TOOLS:
         if not allow_web and name in ("web_search", "web_fetch"):
+            continue
+        if not allow_computer and name in ("browser_action", "computer_action"):
             continue
         if _mode == "low" and name in ("sub_agent",):
             continue
@@ -3894,6 +3934,16 @@ def _tool_skill(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]
     return {"ok": True, "name": args.get("name"), "content": body}
 
 
+def _tool_browser_action(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
+    from .cli_computer import run_browser_action
+    return run_browser_action(state, args, is_ssrf_blocked_url)
+
+
+def _tool_computer_action(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
+    from .cli_computer import run_computer_action
+    return run_computer_action(state, args)
+
+
 _TOOL_HANDLERS: dict[str, Callable[[ToolSessionState, dict[str, Any]], dict[str, Any]]] = {
     "glob": _tool_glob,
     "ls": _tool_ls,
@@ -3915,6 +3965,8 @@ _TOOL_HANDLERS: dict[str, Callable[[ToolSessionState, dict[str, Any]], dict[str,
     "git_checkpoint": _tool_git_checkpoint,
     "web_search": _tool_web_search,
     "web_fetch": _tool_web_fetch,
+    "browser_action": _tool_browser_action,
+    "computer_action": _tool_computer_action,
     "todo_write": _tool_todo_write,
     "enter_plan_mode": _tool_enter_plan_mode,
     "exit_plan_mode": _tool_exit_plan_mode,

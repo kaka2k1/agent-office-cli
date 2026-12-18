@@ -192,6 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--backend", choices=("native", "agy", "codex"), default="native", help="Bộ thực thi vòng lặp")
     parser.add_argument("--allow-web", action="store_true", default=False, help="Cho phép công cụ web_search/web_fetch (mặc định tắt)")
+    parser.add_argument("--allow-computer", action="store_true", default=False, help="Cho phép Computer Use & điều khiển trình duyệt Playwright (mặc định tắt)")
     parser.add_argument("--context-budget", type=int, default=None, help="Ghi đè giới hạn ký tự ngữ cảnh cho compaction")
     parser.add_argument("--max-loops", type=int, default=None, help="Ghi đè số vòng lặp tối đa của mode")
     parser.add_argument("--sandbox", choices=("off", "auto", "bwrap"), default=None, help="Chế độ sandbox cho bash (off, auto, bwrap)")
@@ -765,6 +766,7 @@ _REPL_BUILTINS = {
     "/perm <ask|accept|plan|auto>": "Đổi chế độ quyền (hoặc bấm Shift+Tab trong phiên)",
     "/sandbox <bwrap|auto|off>": "Xem hoặc đổi chế độ sandbox",
     "/web <on|off|câu hỏi>": "Bật/tắt tìm kiếm web (web_search + web_fetch) hoặc hỏi có trích nguồn",
+    "/computer <on|off>": "Bật/tắt Computer Use & điều khiển web Playwright (mặc định tắt)",
     "/status": "Xem trạng thái phiên (mode, permission, sandbox, version)",
     "/doctor": "Kiểm tra môi trường, sandbox và kết nối LLM",
     "/update [--check]": "Kiểm tra hoặc cập nhật phiên bản mới (xác minh SHA-256)",
@@ -946,6 +948,14 @@ def _apply_slash_workflow(
         print(f"[/sandbox] Đã chuyển sandbox sang `{args.sandbox}`.")
         return (True, None)
 
+    if cmd == "/computer":
+        if rest in ("on", "off"):
+            args.allow_computer = rest == "on"
+            print(f"[/computer] Computer Use & Playwright {'BẬT' if args.allow_computer else 'TẮT'} (browser_action + computer_action).")
+            return (True, None)
+        print(f"Computer Use hiện {'BẬT' if getattr(args, 'allow_computer', False) else 'TẮT'}. Dùng: /computer on | /computer off")
+        return (True, None)
+
     if cmd == "/web":
         if rest in ("on", "off"):
             args.allow_web = rest == "on"
@@ -966,7 +976,7 @@ def _apply_slash_workflow(
         print(
             f"version=v{CLI_VERSION} | mode={args.mode} | model={_active_model(args)} | "
             f"effort={getattr(args, 'model_effort', 'auto')} | sub-agent={getattr(args, 'sub_agent_effort', 'auto')} | permission={args.permission_mode or 'default'} | "
-            f"web={'on' if getattr(args, 'allow_web', False) else 'off'} | sandbox={args.sandbox or os.environ.get('AO_CLI_SANDBOX', 'bwrap')} | "
+            f"web={'on' if getattr(args, 'allow_web', False) else 'off'} | computer={'on' if getattr(args, 'allow_computer', False) else 'off'} | sandbox={args.sandbox or os.environ.get('AO_CLI_SANDBOX', 'bwrap')} | "
             f"E3-default={int(defaults)} | tester={tester} | "
             f"E4_LEAN={os.environ.get('AO_CLI_E4_PROTOCOL', '0')}/{os.environ.get('AO_CLI_LEAN_TOOLS', '0')} | "
             f"session={last_session or '(new)'} | repo={Path(args.repo).resolve()}"
@@ -1240,6 +1250,8 @@ def _run_interactive(args: argparse.Namespace) -> int:
             nested.extend(["--attach", path])
         if args.allow_web:
             nested.append("--allow-web")
+        if getattr(args, "allow_computer", False):
+            nested.append("--allow-computer")
         if args.json:
             nested.append("--json")
         if args.trace:
@@ -1652,6 +1664,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_loops_override=args.max_loops,
                 trace_callback=trace_cb,
                 allow_web=args.allow_web,
+                allow_computer=getattr(args, "allow_computer", False),
                 context_budget_chars=args.context_budget,
                 sandbox_mode=args.sandbox,
                 permission_mode=args.permission_mode,
@@ -1672,6 +1685,7 @@ def main(argv: list[str] | None = None) -> int:
                 protect_check_files=args.protect_check_file,
                 attachments=attachments,
                 allow_web=args.allow_web,
+                allow_computer=getattr(args, "allow_computer", False),
                 context_budget_chars=args.context_budget,
                 model_name=args.model,
                 max_loops_override=args.max_loops,
@@ -1695,6 +1709,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_loops_override=args.max_loops,
                 trace_callback=trace_cb,
                 allow_web=args.allow_web,
+                allow_computer=getattr(args, "allow_computer", False),
                 context_budget_chars=args.context_budget,
                 sandbox_mode=args.sandbox,
                 permission_mode=args.permission_mode,

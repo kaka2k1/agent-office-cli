@@ -737,6 +737,7 @@ class CliAgentRunner:
         max_loops_override: int | None = None,
         trace_callback: Callable[[str], None] | None = None,
         allow_web: bool = False,
+        allow_computer: bool = False,
         context_budget_chars: int | None = None,
         execution_source: str = "fallback",
         ask_user_cb: Callable | None = None,
@@ -789,6 +790,7 @@ class CliAgentRunner:
         self.max_loops = max(1, int(max_loops_override)) if max_loops_override else self.cfg.max_loops
         self.check = (check or "").strip()
         self.allow_web = bool(allow_web)
+        self.allow_computer = bool(allow_computer)
         self.context_budget_chars = (
             max(1200, int(context_budget_chars))
             if context_budget_chars is not None
@@ -1431,6 +1433,7 @@ class CliAgentRunner:
             "plan_mode": bool(r["plan_mode"]) if "plan_mode" in r else (
                 self.cfg.auto_plan_mode or self.permission_mode == "plan"),
             "allow_web": self.allow_web,
+            "allow_computer": self.allow_computer,
             "default_check": self.check or None,
             "execution_source": self.execution_source,
             "ask_user_cb": self.ask_user_cb,
@@ -2277,7 +2280,7 @@ class CliAgentRunner:
             except (OSError, RuntimeError, ValueError, SessionNotFoundError) as exc:
                 self._emit_step(f"[reward] persist failed: {type(exc).__name__}: {exc}")
 
-        tool_specs = get_tool_specs(mode=self.cfg.name, allow_web=self.allow_web)
+        tool_specs = get_tool_specs(mode=self.cfg.name, allow_web=self.allow_web, allow_computer=self.allow_computer)
         keep = (relevant_tool_names(self.repo, goal, mcp=self._mcp is not None and bool(self._mcp_index_cached()),
                                     skills=bool(self._skills_present()))
                 if r7_enabled("AO_CLI_TOOL_PRUNE") else None)
@@ -3697,6 +3700,7 @@ def run_with_agy_fallback(
     protect_check_files: list[Path] | tuple[Path, ...] = (),
     attachments: list[ExtractedAttachment] = (),
     allow_web: bool = False,
+    allow_computer: bool = False,
     context_budget_chars: int | None = None,
     model_name: str | None = None,
     model_caller: ModelCallable | None = None,
@@ -3802,6 +3806,7 @@ def run_with_agy_fallback(
         max_loops_override=max_loops_override,
         trace_callback=trace_callback,
         allow_web=allow_web,
+        allow_computer=allow_computer,
         context_budget_chars=context_budget_chars,
         execution_source="fallback",
         sandbox_mode=sandbox_mode,
