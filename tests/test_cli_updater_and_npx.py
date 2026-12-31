@@ -119,3 +119,33 @@ def test_npm_launcher_runs_the_copy_that_update_upgrades(tmp_path: Path) -> None
     for args in (["--version"], ["doctor"]):
         out = subprocess.run(["node", str(root / "bin" / "agent_office_cli.js"), *args], capture_output=True, text=True, env=env)
         assert out.stdout.strip() == f"upgraded copy {args[0]}"
+
+
+def test_doctor_tells_whether_the_key_exchange_is_post_quantum(monkeypatch):
+    from orchestrator import cli_updater as u
+    seen = []
+
+    class Reply:
+        def __init__(self, body): self.body = body
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, n): return self.body
+
+    def answer(body):
+        def urlopen(req, timeout):
+            seen.append(req)
+            return Reply(body)
+        monkeypatch.setattr(u.urllib.request, "urlopen", urlopen)
+
+    answer(b"tls=TLSv1.3\nkex=X25519MLKEM768\n")
+    assert u.post_quantum_line("https://gw.example.com/x") == "yes (X25519MLKEM768)"
+    assert seen[0].full_url == "https://gw.example.com/cdn-cgi/trace" and not seen[0].has_header("Authorization")
+    answer(b"kex=X25519\n")
+    monkeypatch.setattr(u.ssl, "OPENSSL_VERSION_INFO", (3, 0, 13, 0, 0))
+    assert u.post_quantum_line("https://gw.example.com").startswith("NO (") and "--managed-python" in u.post_quantum_line("https://gw.example.com")
+    monkeypatch.setattr(u.ssl, "OPENSSL_VERSION_INFO", (3, 5, 4, 0, 0))
+    assert u.post_quantum_line("https://gw.example.com") == "NO (the server chose X25519)"
+    answer(b"<html>404 kex=\x1b[2J</html>")
+    assert u.post_quantum_line("https://gw.example.com").startswith("supported (")
+    seen.clear()
+    assert u.key_exchange("http://127.0.0.1:11434") == "" and not seen

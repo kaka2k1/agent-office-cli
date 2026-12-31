@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -50,6 +51,8 @@ class BackgroundManager:
         self._seq = 0
 
     def start(self, command: str) -> dict[str, Any]:
+        if sys.platform == "win32":
+            return {"error": "Chạy nền chưa dùng được trên Windows thuần; hãy chạy lệnh ở một cửa sổ khác."}
         self._seq += 1
         tid = f"bg-{self._seq}"
         log_dir = Path(tempfile.gettempdir()) / "ao_cli_bg"

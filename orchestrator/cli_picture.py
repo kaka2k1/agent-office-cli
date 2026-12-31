@@ -55,7 +55,7 @@ def make_picture(text: str, folder: Path, out: str | None = None, before: str = 
 def command(text: str, folder: Path, out: str | None = None) -> int:
     """Draw, save and say where; 0 when a picture was made."""
     before = ""
-    m = re.match(r"(?i)(?:sửa|sua|edit)\b[\s:]*(.*)", text, re.S)
+    m = re.match(r"(?i)(?:sửa|sua|edit)\b(?!\s+(?:chữa|xe|nhà|máy|điện|ống|giày))[\s:]*(.*)", text, re.S)
     if m and _LAST:
         text, before = m[1].strip(), _LAST["shows"]
     if not text.strip():

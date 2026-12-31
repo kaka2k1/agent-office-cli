@@ -10,6 +10,15 @@ from pathlib import Path
 
 # version, "what is new", "how to use it"
 NOTES: list[tuple[str, str, str]] = [
+    ("0.2.9", """- Windows thuần (không cần WSL2) chạy được lệnh và test bằng PowerShell. Mỗi lệnh đều hỏi bạn trước khi chạy.
+- Lệnh cần xác nhận (cài gói, `git commit`…) giờ hỏi ngay trong terminal, trước đây bị từ chối luôn. Áp dụng cho cả Linux.
+- Kết nối tới máy chủ dùng được khóa hậu lượng tử (X25519MLKEM768); lệnh `doctor` đo và cho biết máy bạn có đang dùng không.
+- `/image sửa …` khi phiên chưa có ảnh nào thì báo rõ, không còn hiểu nhầm.""",
+     """- Khi trợ lý muốn chạy lệnh, CLI hiện nguyên văn lệnh đó: đọc kỹ, gõ `c` rồi Enter để cho phép; chỉ bấm Enter là từ chối.
+- Cùng một lệnh được duyệt rồi thì không hỏi lại trong lượt đó. Các lệnh chỉ xem như `dir`, `type a.txt` trong dự án không hỏi.
+- Windows thuần không có hộp cát: lệnh bạn duyệt chạy với toàn bộ quyền của bạn. Dự án lạ thì hãy dùng WSL2.
+- Kiểm tra khóa hậu lượng tử: `agent_office_cli doctor`, dòng `Post-quantum key exchange`. Nếu là `NO`, cài lại bằng `uv tool install --managed-python --python 3.12 --force …` theo README.
+- Chạy tự động (`--json`, không có terminal) trên Windows thuần: lệnh vẫn bị từ chối, vì không có người duyệt."""),
     ("0.2.8", """- Tạo ảnh bằng AI, miễn phí, ngay trong CLI. Ảnh 512x512, lưu thành tệp JPG trong thư mục đang làm việc.
 - Lệnh `/whatsnew` cho biết phiên bản đang chạy có gì mới và cách dùng.""",
      """- Vẽ ảnh trong phiên CLI: `/image con mèo ngồi bên cửa sổ, trời mưa, tranh màu nước`
@@ -25,8 +34,19 @@ NOTES: list[tuple[str, str, str]] = [
 - Cập nhật: `agent_office_cli update`
 - Đã cài bản 0.2.5 trở về trước bằng npm: gỡ bằng `npm uninstall -g @kaka2k1/agent-office-cli`, rồi cài lại theo README."""),
 ]
-GATEWAY = {"0.2.8": "1.3.3", "0.2.7": "1.3.2"}   # number of the same version on the key-protected server
+GATEWAY = {"0.2.9": "1.3.4", "0.2.8": "1.3.3", "0.2.7": "1.3.2"}   # number of the same version on the key-protected server
 WEB: list[tuple[str, str, str]] = [
+    ("31/12/2026 (tải về và ghi nhớ)", """- Tải một câu trả lời về máy: Word, Excel hoặc PDF.
+- Trợ lý nhớ tên, công việc, cách bạn muốn được trả lời và những điều bạn nhờ nhớ, dùng cho mọi đoạn chat của riêng bạn.""",
+     """- Bấm mũi tên xuống dưới câu trả lời, chọn loại tệp. Excel chỉ có khi câu trả lời có bảng. Với PDF, trình duyệt mở cửa sổ in: chọn "Lưu dưới dạng PDF".
+- Bấm tên bạn ở góc trang, chọn "Ghi nhớ về bạn" để ghi, xem hoặc xóa.
+- Hoặc nhắn thẳng, ví dụ "hãy nhớ tôi bị dị ứng tôm". Mật khẩu, mã PIN và số thẻ không được lưu."""),
+    ("31/12/2026 (nút dưới tin nhắn)", """- Sửa lại câu đã hỏi mà không phải mở đoạn chat mới.
+- Tạo lại câu trả lời cuối khi chưa vừa ý.
+- Đánh giá câu trả lời tốt hay chưa tốt.""",
+     """- Rê chuột vào câu bạn đã hỏi, bấm hình bút chì, sửa rồi bấm "Gửi lại". Câu mới thay câu cũ, các tin nhắn phía sau bị xóa; tệp đã đính kèm vẫn giữ.
+- Bấm mũi tên xoay tròn dưới câu trả lời cuối để máy trả lời lại câu đó.
+- Bấm ngón tay lên hoặc xuống dưới câu trả lời; nếu chưa tốt, chọn thêm lý do như "Sai thông tin"."""),
     ("31/12/2026", """- Tạo ảnh bằng AI ngay trong trang chat, miễn phí, 200 ảnh mỗi người mỗi ngày.""",
      """- Nhắn thẳng, ví dụ "vẽ con mèo ngồi trên mái ngói", hoặc bấm nút "Tạo ảnh" rồi tả ảnh.
 - Sửa ảnh vừa vẽ: nhắn tiếp, ví dụ "đổi mèo thành chó corgi". Ảnh được vẽ lại từ đầu theo mô tả mới, nên các chi tiết khác cũng có thể đổi.

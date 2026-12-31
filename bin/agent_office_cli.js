@@ -214,7 +214,11 @@ function ensureRuntime() {
 
   let res;
   if (hasUv) {
-    res = spawnSync("uv", ["venv", "--python", "3.12", VENV_DIR], { stdio: "inherit", shell: false });
+    // uv's own Python brings OpenSSL 3.5+, which offers a post-quantum key exchange; the system one often does not
+    res = spawnSync("uv", ["venv", "--managed-python", "--python", "3.12", VENV_DIR], { stdio: "inherit", shell: false });
+    if (res.status !== 0) {
+      res = spawnSync("uv", ["venv", "--python", "3.12", VENV_DIR], { stdio: "inherit", shell: false });
+    }
     if (res.status !== 0) {
       res = spawnSync("uv", ["venv", VENV_DIR], { stdio: "inherit", shell: false });
     }

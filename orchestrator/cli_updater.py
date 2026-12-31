@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-CLI_VERSION = "0.2.8"
+CLI_VERSION = "0.2.9"
 DEFAULT_REPO = os.environ.get("AO_CLI_UPDATE_REPO", "kaka2k1/agent-office-cli").strip() or "kaka2k1/agent-office-cli"
 CACHE_TTL_S = 12 * 3600
 
@@ -197,6 +198,27 @@ def run_update_command(argv: list[str] | None = None) -> int:
         return 0
 
 
+def key_exchange(url: str) -> str:
+    """How the connection to `url` agrees on its key, as Cloudflare saw it: "X25519MLKEM768", "X25519", or "" when unknown."""
+    if not url.startswith("https://"):
+        return ""
+    try:
+        with urllib.request.urlopen(urllib.request.Request("/".join(url.split("/")[:3]) + "/cdn-cgi/trace", headers={"User-Agent": f"agent-office-cli/{CLI_VERSION}"}), timeout=4.0) as r:
+            m = re.search(r"^kex=([A-Za-z0-9]{1,40})$", r.read(4096).decode("ascii", "replace"), re.M)
+            return m.group(1) if m else ""
+    except Exception:
+        return ""
+
+
+def post_quantum_line(url: str) -> str:
+    kex, lib = key_exchange(url), ssl.OPENSSL_VERSION
+    if "MLKEM" in kex:
+        return f"yes ({kex})"
+    if ssl.OPENSSL_VERSION_INFO < (3, 5):
+        return f"NO ({lib}; needs 3.5 or newer: uv tool install --managed-python --python 3.12 --force …)"
+    return f"NO (the server chose {kex})" if kex else f"supported ({lib}); this address does not tell which one it uses"
+
+
 def run_doctor_command() -> int:
     """Print cross-platform security, sandbox, and runtime readiness diagnostics."""
     is_win = sys.platform == "win32"
@@ -205,6 +227,11 @@ def run_doctor_command() -> int:
     wsl = shutil.which("wsl") if is_win else None
     uv_bin = shutil.which("uv")
     sandbox_env = os.environ.get("AO_CLI_SANDBOX", "bwrap (default fail-closed)")
+    try:
+        from . import cli_auth
+        gateway = (cli_auth.load_credentials() or {}).get("gateway_url", "")
+    except Exception:
+        gateway = ""
     ollama_url = os.environ.get("AO_OLLAMA_URL") or os.environ.get("AO_CLI_OLLAMA_URL") or "http://127.0.0.1:11434"
 
     print(f"agent_office_cli version : v{CLI_VERSION}")
@@ -215,7 +242,9 @@ def run_doctor_command() -> int:
     if is_win:
         print(f"WSL2 available           : {wsl or 'no (recommended for bwrap sandbox)'}")
         print(f"Docker available         : {docker or 'no'}")
-        print("Windows security note    : Native Windows has no bwrap; use WSL2/Docker for untrusted repos, or keep approval prompts enabled.")
+        from . import cli_windows
+        print(f"Commands run with        : {cli_windows.shell()}")
+        print("Windows security note    : no sandbox on native Windows; every command waits for your yes. Use WSL2 for projects you do not trust.")
     else:
         print(f"bubblewrap (bwrap)       : {bwrap or 'MISSING (install bubblewrap for OS sandbox!)'}")
         print(f"Docker available         : {docker or 'no'}")
@@ -239,6 +268,7 @@ def run_doctor_command() -> int:
     except Exception:
         pass
     print(f"LLM status               : {llm_state}")
+    print(f"Post-quantum key exchange: {post_quantum_line(gateway or ollama_url)}")
     info = check_for_update(force=True)
     if info:
         print(f"Update status            : v{info['version']} available (run `agent_office_cli update`)")

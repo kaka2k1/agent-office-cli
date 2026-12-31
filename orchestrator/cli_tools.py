@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, Callable
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
+from . import cli_windows
 from .attachments import (
     extract_docx_text,
     extract_image_ocr,
@@ -216,6 +217,7 @@ class ToolSessionState:
     execution_source: str = "fallback"
     sandbox_mode: str = field(default_factory=_default_sandbox_mode)
     auto_approve_confirm: bool = False
+    approved_commands: set[str] = field(default_factory=set)   # commands the person said yes to in this run
     created_files: set[str] = field(default_factory=set)
     finish_result: dict | None = None
     verification_receipt: dict | None = None
@@ -3128,6 +3130,8 @@ def sandbox_exec_argv(state: ToolSessionState, cmd: str, denied_paths: list[str]
     docker_argv = _docker_exec_argv(state, cmd)
     if docker_argv is not None:
         return docker_argv
+    if cli_windows.active():       # checks that run code without asking (finish review, notebooks, spec cases) stay off there
+        return {"ok": False, "blocked": True, "sandbox_unavailable": True, "error": "Windows thuần không có hộp cát nên bước tự chạy mã này bị bỏ qua."}
     exec_argv = ["/bin/sh", "-c", cmd]
     sbox_mode = (state.sandbox_mode or "off").strip().lower()
     if sbox_mode in ("auto", "bwrap"):
@@ -3222,7 +3226,7 @@ def _tool_bash(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
             return {"ok": False, "error": f"Unknown background process: {bg_id}"}
         proc = entry["proc"]
         if proc.poll() is None:
-            proc.terminate()
+            entry["job"].kill() if entry.get("job") else proc.terminate()
             try:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
@@ -3245,6 +3249,12 @@ def _tool_bash(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
         # security audit 16/12: without bwrap the regex classifier is not a boundary — inline interpreter code, home /
         # secret paths and remote-access tools need the user's confirmation
         perm, reason = "confirm", "no sandbox: inline code / home paths / remote tools need confirmation"
+    on_windows = cli_windows.active()
+    if on_windows:              # no sandbox there: only a yes of the person at the terminal starts a command
+        win_perm, win_reason = cli_windows.judge(cmd, str(state.repo), allow_web=state.allow_web)
+        if win_perm == "deny":
+            return {"ok": False, "error": win_reason, "blocked": True, "hint": cli_windows.HINT}
+        perm, reason = win_perm, win_reason
     dl_verdict = None
     if os.environ.get("AO_CLI_DOWNLOAD_GUARD", "1") != "0":
         # 16/12 user rule: check security BEFORE anything is downloaded (typosquats, untrusted indexes/hosts,
@@ -3262,12 +3272,12 @@ def _tool_bash(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
         if rel_d in cmd or (state.repo / rel_d).as_posix() in cmd:
             return {"ok": False, "blocked": True,
                     "error": f"Lệnh chạm tới '{rel_d}' đang bị permission rule Read deny; không được đọc qua bash."}
-    if (perm == "confirm" and not state.auto_approve_confirm and not args.get("_permission_allow")
-            and cmd != (state.default_check or "").strip()):
+    if perm == "confirm" and cmd not in state.approved_commands and (on_windows or not state.auto_approve_confirm and not args.get("_permission_allow")
+                              and cmd != (state.default_check or "").strip()):
         cb = state.confirm_cb or state.ask_user_cb
         approved = False
         if cb is not None:
-            q = f"Confirm bash command execution: {cmd}"
+            q = f"Trợ lý muốn chạy lệnh:\n{cmd}" + (f"\n({reason})" if on_windows else "")
             if dl_verdict is not None and dl_verdict.is_download:
                 q += "\n" + dl_verdict.summary()
             try:
@@ -3275,7 +3285,9 @@ def _tool_bash(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
             except TypeError:
                 ans = cb(q)
             approved = ans is True or (isinstance(ans, str) and ans.strip().lower() in ("y", "yes", "allow", "ok", "true"))
-        if not approved:
+        if approved:
+            state.approved_commands.add(cmd)          # exactly this command is not asked again in this run
+        else:
             hint = ("Lệnh này cần người dùng xác nhận và đã KHÔNG được chạy. Đừng thử lại biến thể của nó (đổi cờ/ống/cd "
                     "cũng bị chặn như nhau).")
             if re.search(r"\b(?:pip3?|uv pip|conda|npm|pnpm|yarn|apt(?:-get)?|playwright install)\b", cmd):
@@ -3284,9 +3296,10 @@ def _tool_bash(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
             return {"ok": False, "error": f"Confirmation required for command: {cmd}", "blocked": True,
                     "confirm_required": True, "hint": hint}
 
-    exec_argv = sandbox_exec_argv(state, cmd, denied_paths)
+    exec_argv = None if on_windows else sandbox_exec_argv(state, cmd, denied_paths)
     if isinstance(exec_argv, dict):
         return exec_argv
+    job: Any = None
 
     if action == "start":
         bg_id = str(args.get("bg_id") or f"bg-{uuid.uuid4().hex[:8]}")
@@ -3295,34 +3308,50 @@ def _tool_bash(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
         fd, tmp_name = tempfile.mkstemp(prefix=f"ao-bg-{bg_id}-", suffix=".log")   # 0600, no symlink clobbering
         tmp_log = Path(tmp_name)
         log_fh = os.fdopen(fd, "w", encoding="utf-8")
-        proc = subprocess.Popen(
-            exec_argv,
-            cwd=state.repo,
-            env=_sanitized_env(state.repo),
-            stdin=subprocess.DEVNULL,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        state.bg_processes[bg_id] = {"proc": proc, "log_path": str(tmp_log), "command": cmd, "fh": log_fh}
+        if on_windows:
+            try:
+                proc, job = cli_windows.start(cmd, state.repo, stdout=log_fh, stderr=subprocess.STDOUT)
+            except OSError as exc:
+                return {"ok": False, "blocked": True, "error": f"Không chạy được PowerShell an toàn nên lệnh bị từ chối: {exc}"}
+        else:
+            proc = subprocess.Popen(
+                exec_argv,
+                cwd=state.repo,
+                env=_sanitized_env(state.repo),
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        state.bg_processes[bg_id] = {"proc": proc, "log_path": str(tmp_log), "command": cmd, "fh": log_fh, "job": job}
         return {"ok": True, "bg_id": bg_id, "pid": proc.pid, "command": cmd}
 
     timeout = max(1, min(300, int(args.get("timeout") or 60)))
     t_start = time.monotonic()
     pre_hash = workspace_content_hash(state.repo, ignore=state.fingerprint_ignore)
     git_pre = _git_exec_state(state.repo)
-    proc = subprocess.Popen(
-        exec_argv,
-        cwd=state.repo,
-        env=_sanitized_env(state.repo),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
+    if on_windows:
+        try:
+            proc, job = cli_windows.start(cmd, state.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return {"ok": False, "blocked": True, "error": f"Không chạy được PowerShell an toàn nên lệnh bị từ chối: {exc}"}
+    else:
+        proc = subprocess.Popen(
+            exec_argv,
+            cwd=state.repo,
+            env=_sanitized_env(state.repo),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            start_new_session=True,
+        )
 
     def _stop_child_group() -> tuple[str, str]:
+        if job is not None:
+            job.kill()
+            return proc.communicate()
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -3364,6 +3393,8 @@ def _tool_bash(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
         _stop_child_group()
         raise
 
+    if job is not None:
+        job.close()                # also ends what the command left running
     git_tamper = _git_exec_repair(state.repo, git_pre)
     passed = proc.returncode == 0
     stdout_text = stdout_text or ""

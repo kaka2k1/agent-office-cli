@@ -12,7 +12,7 @@ Trợ lý lập trình chạy trong terminal: đọc và sửa code, chạy lệ
 
 ---
 
-**Có gì mới ở từng phiên bản và cách dùng:** xem [CHANGELOG](CHANGELOG.md), hoặc gõ `/whatsnew` trong CLI (từ bản 0.2.8).
+**Có gì mới ở từng phiên bản và cách dùng:** xem [CHANGELOG](CHANGELOG.md), hoặc gõ `/whatsnew` trong CLI (từ bản 0.2.9).
 
 ## 1. Cài trên Linux
 
@@ -35,7 +35,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 **Bước 3. Cài CLI.**
 
 ```bash
-uv tool install --python 3.12 https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.8/agent_office_cli-0.2.8-py3-none-any.whl
+uv tool install --managed-python --python 3.12 https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.9/agent_office_cli-0.2.9-py3-none-any.whl
 ```
 
 **Bước 4. Kiểm tra.**
@@ -60,7 +60,7 @@ bwrap --ro-bind / / true && echo "Hộp cát chạy được"
 
 ## 2. Cài trên Windows
 
-Hãy cài CLI **bên trong WSL2** (Linux chạy trong Windows). CLI cần shell của Linux để chạy lệnh và test, nên trên Windows thuần nó chỉ hỏi đáp, đọc và sửa file được.
+Nên cài CLI **bên trong WSL2** (Linux chạy trong Windows): ở đó lệnh chạy trong hộp cát. Từ bản 0.2.9, Windows thuần cũng chạy được lệnh và test, nhưng không có hộp cát nên CLI hỏi bạn trước từng lệnh.
 
 **Bước 1. Cài WSL2.** Mở **PowerShell** bằng quyền quản trị (Run as administrator):
 
@@ -83,12 +83,12 @@ Dự án lớn chạy nhanh hơn nhiều nếu để trong thư mục của Linu
 
 ### Không cài được WSL2
 
-Vẫn cài được trên Windows thuần để hỏi đáp, đọc và sửa file. **Không có hộp cát**, vì vậy chỉ mở dự án mà bạn tin tưởng. Trong PowerShell:
+Cài thẳng trên Windows, không cần WSL2. **Không có hộp cát**: lệnh bạn duyệt chạy với toàn bộ quyền của bạn, vì vậy chỉ mở dự án mà bạn tin tưởng và đọc kỹ lệnh trước khi gõ `c`. Trong PowerShell:
 
 ```powershell
 winget install --id astral-sh.uv -e
 # Đóng PowerShell, mở lại, rồi chạy tiếp:
-uv tool install --python 3.12 https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.8/agent_office_cli-0.2.8-py3-none-any.whl
+uv tool install --managed-python --python 3.12 https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.9/agent_office_cli-0.2.9-py3-none-any.whl
 uv tool update-shell
 # Đóng PowerShell và mở lại lần nữa:
 agent_office_cli doctor
@@ -146,7 +146,7 @@ npm uninstall -g @kaka2k1/agent-office-cli
 Cài thêm Playwright và Chromium vào cùng chỗ với CLI:
 
 ```bash
-uv tool install --python 3.12 --force --with playwright https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.8/agent_office_cli-0.2.8-py3-none-any.whl
+uv tool install --managed-python --python 3.12 --force --with playwright https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.9/agent_office_cli-0.2.9-py3-none-any.whl
 "$(uv tool dir)/agent-office-cli/bin/python" -m playwright install --with-deps chromium
 ```
 
@@ -176,7 +176,7 @@ Muốn CLI điều khiển cả cửa sổ trên màn hình Linux (X11), cài th
 Cần Node.js 18+, Git và Python 3.10+ (hoặc `uv`). `--allow-git=all` cần cho npm 12:
 
 ```bash
-npm install -g --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.8
+npm install -g --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.9
 agent_office_cli doctor
 ```
 
@@ -240,11 +240,11 @@ Mở trình duyệt tại **`http://<server-ip>:8787/admin/cli-users`** để:
 ```bash
 # Linux / macOS:
 export AO_CLI_AUTH_URL="http://<server-ip>:8787"
-npx --yes --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.8 doctor
+npx --yes --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.9 doctor
 
 # Windows PowerShell:
 $env:AO_CLI_AUTH_URL="http://<server-ip>:8787"
-npx --yes --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.8 doctor
+npx --yes --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.9 doctor
 ```
 - CLI sẽ yêu cầu nhập `Username` và `Password` (ẩn ký tự) **trước khi tạo venv hay cài bất kỳ gói Python nào**.
 - Sai mật khẩu hoặc tài khoản bị Admin khóa -> thoát ngay với mã lỗi `3` và không cài gì vào máy.
@@ -260,5 +260,6 @@ npx --yes --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.
 
 1. **Zero npm dependencies & Zero `postinstall` scripts:** Miễn nhiễm với mã độc cài đặt npm; chạy an toàn với `--ignore-scripts`.
 2. **Isolated Python Runtime:** Cài gói Python vào `~/.agent-office/runtime/v<VERSION>/venv/` hoàn toàn tách biệt với Python hệ thống.
-3. **Fail-Closed OS Sandbox:** Trên Linux mặc định bắt buộc `bwrap` (`AO_CLI_SANDBOX=bwrap`); Windows thuần không có hộp cát, hãy dùng WSL2.
+3. **Fail-Closed OS Sandbox:** Trên Linux mặc định bắt buộc `bwrap` (`AO_CLI_SANDBOX=bwrap`); Windows thuần không có hộp cát: mỗi lệnh phải được bạn duyệt, một số lệnh phá hoại bị chặn hẳn; dự án lạ thì dùng WSL2.
+   - **Trao đổi khóa hậu lượng tử:** cài bằng `uv` với `--managed-python` thì kết nối tới địa chỉ `https://` của máy chủ dùng X25519MLKEM768 (cần OpenSSL 3.5 trở lên). Xem máy mình: `agent_office_cli doctor`, dòng `Post-quantum key exchange`.
 4. **Pre-Dispatch Safeguard + Transactional `compile()` Edit:** Chặn prompt injection & lộ bí mật trước khi gọi LLM, kiểm biên dịch Python trong RAM trước khi ghi xuống đĩa để không bao giờ làm hỏng file nguồn.

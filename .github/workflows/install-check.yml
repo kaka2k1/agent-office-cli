@@ -36,8 +36,9 @@ jobs:
         run: |
           bwrap --ro-bind / / true
           uv build -q --wheel --out-dir dist
-          uv tool install --python 3.12 --with playwright dist/*.whl
+          uv tool install --managed-python --python 3.12 --with playwright dist/*.whl
           cd /tmp && agent_office_cli --version && agent_office_cli doctor
+          "$(uv tool dir)/agent-office-cli/bin/python" -c "import ssl; assert ssl.OPENSSL_VERSION_INFO >= (3, 5), ssl.OPENSSL_VERSION"
       - name: A command runs inside the sandbox
         run: |
           mkdir -p /tmp/project && cd /tmp/project
@@ -79,7 +80,7 @@ jobs:
         run: |
           python -m pip install -q uv
           uv build -q --wheel --out-dir dist
-          uv tool install --python 3.12 (Get-ChildItem dist\*.whl).FullName
+          uv tool install --managed-python --python 3.12 (Get-ChildItem dist\*.whl).FullName
           & "$(uv tool dir --bin)\agent_office_cli.exe" --version
           if ($LASTEXITCODE) { exit 1 }
           & "$(uv tool dir --bin)\agent_office_cli.exe" doctor
@@ -101,6 +102,11 @@ jobs:
                   print(name, "EXCEPTION", ascii(repr(e))[:300])
           assert len((repo / "b.txt").read_bytes()) == 9 and "ch\u00e0o" in t.dispatch_cli_tool(s, "read_file", {"path": "a.txt"})["content"]
           assert (repo / "b.txt").read_text(encoding="utf-8") == "\u0111\u01b0\u1ee3c\n"
+          asked = []
+          run = lambda yes: t.dispatch_cli_tool(t.ToolSessionState(repo=repo.resolve(), sandbox_mode="off", confirm_cb=lambda q, *a: asked.append(q) or yes), "bash", {"command": "python -c \"print(6*7)\""})
+          no, yes = run(False), run(True)
+          print(ascii(no)[:300], ascii(yes)[:300], sep="\n")
+          assert len(asked) == 2 and not no["ok"] and yes["ok"] and "42" in str(yes), "a command runs after a yes, and only then"
           '@ | Out-File -Encoding utf8 check.py
           & "$(uv tool dir)\agent-office-cli\Scripts\python.exe" check.py
           if ($LASTEXITCODE) { exit 1 }

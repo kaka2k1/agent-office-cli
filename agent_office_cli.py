@@ -1796,6 +1796,7 @@ class _CliSpinner:
         self._steps_done = 0
         self._stop = None
         self._thread = None
+        self.paused = False        # while a question waits for its answer
 
     @classmethod
     def _human_tool(cls, name: str) -> str:
@@ -1877,6 +1878,9 @@ class _CliSpinner:
         def _loop() -> None:
             i = 0
             while not self._stop.is_set():
+                if self.paused:
+                    self._stop.wait(0.1)
+                    continue
                 elapsed = time.monotonic() - self._t0
                 frame = self._FRAMES[i % len(self._FRAMES)]
                 line = f"\r\x1b[2K\x1b[36m{frame}\x1b[0m \x1b[2m[{elapsed:4.1f}s]\x1b[0m {self._step}"
@@ -1902,6 +1906,53 @@ class _CliSpinner:
             sys.stderr.flush()
         except Exception:
             pass
+
+
+def _shown(text: str) -> str:
+    """A command as it really is: control, bidirectional and zero-width characters become visible codes."""
+    return "".join(c if c == "\n" or (c.isprintable() and not "\u202a" <= c <= "\u202e") else f"<U+{ord(c):04X}>" for c in str(text))
+
+
+def _terminal_confirm(spinner):
+    """The yes/no question for a command, or None when nobody sits at a terminal (then such commands are refused)."""
+    if not (sys.stdin and sys.stdin.isatty() and sys.stderr.isatty()):
+        return None
+    import threading
+    lock = threading.Lock()
+
+    def ask(question: str, options=None) -> bool:
+        with lock:
+            if len(question) > 6000:
+                print("Lệnh quá dài để duyệt nên bị từ chối.", file=sys.stderr)
+                return False
+            if spinner is not None:
+                spinner.paused = True
+                time.sleep(0.15)
+            try:
+                head, _, body = _shown(question).partition("\n")
+                print("\r\x1b[2K\n" + head, file=sys.stderr)
+                for row in body.split("\n") if body else ():
+                    print("  │ " + row, file=sys.stderr)
+                try:                                     # keys typed before the question appeared are no answer to it
+                    if sys.platform == "win32":
+                        import msvcrt
+                        while msvcrt.kbhit():
+                            msvcrt.getwch()
+                    else:
+                        import termios
+                        termios.tcflush(sys.stdin, termios.TCIFLUSH)
+                except Exception:  # noqa: BLE001
+                    pass
+                sys.stderr.write("Cho phép chạy? Gõ c (có) rồi Enter; Enter không là từ chối: ")
+                sys.stderr.flush()
+                try:
+                    return sys.stdin.readline().strip().lower() in ("c", "co", "có", "y", "yes")
+                except UnicodeDecodeError:
+                    return False
+            finally:
+                if spinner is not None:
+                    spinner.paused = False
+    return ask
 
 
 def _require_login_or_exit() -> int | None:
@@ -2082,6 +2133,7 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "output_format", None) == "json":
             args.json = True
         stream_json = getattr(args, "output_format", None) == "stream-json"
+        confirm_cb = None
         spinner: _CliSpinner | None = None
         if stream_json:
             def trace_cb(msg: str) -> None:   # one JSON event per harness step on stdout (headless consumers)
@@ -2100,6 +2152,8 @@ def main(argv: list[str] | None = None) -> int:
                     spinner.update(msg)
                 if args.trace:
                     print(f"\r\x1b[2K{msg}", file=sys.stderr, flush=True)
+        if not stream_json and not getattr(args, "json", False):
+            confirm_cb = _terminal_confirm(spinner)
         from orchestrator.cli_model import ModelMaintenanceError, check_maintenance
         maint_msg = check_maintenance()
         if maint_msg:
@@ -2117,6 +2171,7 @@ def main(argv: list[str] | None = None) -> int:
                 model_name=args.model,
                 max_loops_override=args.max_loops,
                 trace_callback=trace_cb,
+                confirm_cb=confirm_cb,
                 allow_web=args.allow_web,
                 allow_computer=getattr(args, "allow_computer", False),
                 context_budget_chars=args.context_budget,
@@ -2162,6 +2217,7 @@ def main(argv: list[str] | None = None) -> int:
                 model_name=args.model,
                 max_loops_override=args.max_loops,
                 trace_callback=trace_cb,
+                confirm_cb=confirm_cb,
                 allow_web=args.allow_web,
                 allow_computer=getattr(args, "allow_computer", False),
                 context_budget_chars=args.context_budget,
