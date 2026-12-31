@@ -39,6 +39,10 @@ jobs:
           uv tool install --managed-python --python 3.12 --with playwright dist/*.whl
           cd /tmp && agent_office_cli --version && agent_office_cli doctor
           "$(uv tool dir)/agent-office-cli/bin/python" -c "import ssl; assert ssl.OPENSSL_VERSION_INFO >= (3, 5), ssl.OPENSSL_VERSION"
+      - name: A model architecture is drawn
+        run: |
+          mkdir -p /tmp/draw && cd /tmp/draw && agent_office_cli draw yolo11m --out so-do && file so-do.png so-do.svg && agent_office_cli draw --list
+          echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"draw_architecture","arguments":{"model":"lenet"}}}' | agent_office_cli mcp-serve | grep '"isError": false'
       - name: A command runs inside the sandbox
         run: |
           mkdir -p /tmp/project && cd /tmp/project
@@ -87,6 +91,8 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           & "$(uv tool dir --bin)\agent_office_cli.exe" --help > $null
           if ($LASTEXITCODE) { exit 1 }
+          & "$(uv tool dir --bin)\agent_office_cli.exe" draw transformer --out so-do
+          if ($LASTEXITCODE -or -not (Test-Path so-do.png)) { exit 1 }
       - name: Files can be read and edited
         shell: powershell
         run: |

@@ -771,6 +771,7 @@ _REPL_BUILTINS = {
     "/sandbox <bwrap|auto|off>": "Xem hoặc đổi chế độ sandbox",
     "/web <on|off|câu hỏi>": "Bật/tắt tìm kiếm web (web_search + web_fetch) hoặc hỏi có trích nguồn",
     "/image <mô tả>": "Vẽ ảnh bằng AI trên máy chủ và lưu vào thư mục này (/image sửa <...> để sửa ảnh vừa vẽ)",
+    "/draw <mô hình>": "Vẽ sơ đồ kiến trúc mô hình ra PNG và SVG (/draw yolo11m, /draw --file model.onnx, /draw --list)",
     "/whatsnew [all]": "Phiên bản này có gì mới và cách dùng",
     "/computer <on|off>": "Bật/tắt Computer Use & điều khiển web Playwright (mặc định tắt)",
     "/remember <ghi nhớ>": "Lưu ghi nhớ xuyên phiên vào .agent_office/memory.jsonl",
@@ -1307,6 +1308,16 @@ def _apply_slash_workflow(
     if cmd == "/image":
         from orchestrator.cli_picture import command
         command(rest, Path(args.repo).resolve())
+        return (True, None)
+
+    if cmd == "/draw":
+        import shlex
+        from orchestrator.arch_tool import command
+        try:
+            words = shlex.split(rest, posix=os.name != "nt")
+        except ValueError:
+            words = rest.split()
+        command(words, Path(args.repo).resolve())
         return (True, None)
 
     if cmd == "/whatsnew":
@@ -2048,6 +2059,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument("--out", help="Tên tệp JPG để lưu (mặc định tự đặt)")
         image_args = parser.parse_args(raw_argv[1:])
         return command(" ".join(image_args.prompt), Path.cwd(), image_args.out)
+    if raw_argv and raw_argv[0] == "draw":
+        from orchestrator.arch_tool import command
+        return command(raw_argv[1:], Path.cwd())
+    if raw_argv and raw_argv[0] == "mcp-serve":        # draws on this computer: no account needed
+        from orchestrator.cli_mcp_server import main as _mcp_serve_main
+        return _mcp_serve_main(raw_argv[1:])
     if raw_argv and raw_argv[0] == "scan-model":
         # scan local GGUF chat templates for hidden shell commands / forced tool calls (16/12/2026 GGUF dropper)
         from orchestrator.cli_template_guard import main as _scan_main

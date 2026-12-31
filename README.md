@@ -12,7 +12,7 @@ Trợ lý lập trình chạy trong terminal: đọc và sửa code, chạy lệ
 
 ---
 
-**Có gì mới ở từng phiên bản và cách dùng:** xem [CHANGELOG](CHANGELOG.md), hoặc gõ `/whatsnew` trong CLI (từ bản 0.2.9).
+**Có gì mới ở từng phiên bản và cách dùng:** xem [CHANGELOG](CHANGELOG.md), hoặc gõ `/whatsnew` trong CLI (từ bản 0.2.10).
 
 ## 1. Cài trên Linux
 
@@ -35,7 +35,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 **Bước 3. Cài CLI.**
 
 ```bash
-uv tool install --managed-python --python 3.12 https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.9/agent_office_cli-0.2.9-py3-none-any.whl
+uv tool install --managed-python --python 3.12 https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.10/agent_office_cli-0.2.10-py3-none-any.whl
 ```
 
 **Bước 4. Kiểm tra.**
@@ -88,7 +88,7 @@ Cài thẳng trên Windows, không cần WSL2. **Không có hộp cát**: lệnh
 ```powershell
 winget install --id astral-sh.uv -e
 # Đóng PowerShell, mở lại, rồi chạy tiếp:
-uv tool install --managed-python --python 3.12 https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.9/agent_office_cli-0.2.9-py3-none-any.whl
+uv tool install --managed-python --python 3.12 https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.10/agent_office_cli-0.2.10-py3-none-any.whl
 uv tool update-shell
 # Đóng PowerShell và mở lại lần nữa:
 agent_office_cli doctor
@@ -146,7 +146,7 @@ npm uninstall -g @kaka2k1/agent-office-cli
 Cài thêm Playwright và Chromium vào cùng chỗ với CLI:
 
 ```bash
-uv tool install --managed-python --python 3.12 --force --with playwright https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.9/agent_office_cli-0.2.9-py3-none-any.whl
+uv tool install --managed-python --python 3.12 --force --with playwright https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.10/agent_office_cli-0.2.10-py3-none-any.whl
 "$(uv tool dir)/agent-office-cli/bin/python" -m playwright install --with-deps chromium
 ```
 
@@ -176,7 +176,7 @@ Muốn CLI điều khiển cả cửa sổ trên màn hình Linux (X11), cài th
 Cần Node.js 18+, Git và Python 3.10+ (hoặc `uv`). `--allow-git=all` cần cho npm 12:
 
 ```bash
-npm install -g --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.9
+npm install -g --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.10
 agent_office_cli doctor
 ```
 
@@ -209,11 +209,27 @@ Gõ `agent_office_cli` (hoặc `agent_office_cli --interactive`) để vào ch�
 | `/status` | Xem nhanh `version`, `mode`, `permission`, `sandbox`, `E4_LEAN`, `session`, `repo` |
 | `/compact` | Nén lịch sử hội thoại ở lượt kế tiếp để tiết kiệm context |
 | `/clear` hoặc `/new` | Tạo phiên mới sạch lịch sử |
+| `/draw <mô hình>` | Vẽ sơ đồ kiến trúc mô hình ra PNG và SVG: `/draw yolo11m`, `/draw --file model.onnx`, `/draw --list` |
 | `/doctor` | Kiểm tra Python, `uv`, `bwrap`/Docker/WSL2, LLM endpoint và phiên bản mới |
 | `/update [--check]` | Kiểm tra hoặc tự cập nhật bản mới (có xác minh `SHA256SUMS.txt`) |
 | `/memory` · `/agents` · `/permissions` · `/hooks` | Xem bộ nhớ dự án (`AGENTS.md`/`CLAUDE.md`), sub-agent và quyền |
 | `/like`, `/dislike [tag]`, `/correct <text>` | Ghi nhận phản hồi chất lượng phiên làm việc |
 | `/help` · `/quit` | Xem danh sách lệnh / thoát |
+
+### Vẽ kiến trúc mô hình
+
+Chạy trên máy bạn, không cần mạng, không cần đăng nhập. Tệp mô hình chỉ được đọc, không chạy.
+
+```bash
+agent_office_cli draw yolo11m                        # kiến trúc có sẵn, xem hết: draw --list
+agent_office_cli draw --file model.onnx --out so-do  # mô hình của bạn: ONNX, config.json, YAML của YOLO, JSON của Keras, print(model) lưu thành .txt
+```
+
+Agent hoặc IDE khác dùng được qua MCP, ví dụ trong `.mcp.json`:
+
+```json
+{"mcpServers": {"ve-kien-truc": {"command": "agent_office_cli", "args": ["mcp-serve", "--repo", "."]}}}
+```
 
 ---
 
@@ -240,11 +256,11 @@ Mở trình duyệt tại **`http://<server-ip>:8787/admin/cli-users`** để:
 ```bash
 # Linux / macOS:
 export AO_CLI_AUTH_URL="http://<server-ip>:8787"
-npx --yes --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.9 doctor
+npx --yes --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.10 doctor
 
 # Windows PowerShell:
 $env:AO_CLI_AUTH_URL="http://<server-ip>:8787"
-npx --yes --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.9 doctor
+npx --yes --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.10 doctor
 ```
 - CLI sẽ yêu cầu nhập `Username` và `Password` (ẩn ký tự) **trước khi tạo venv hay cài bất kỳ gói Python nào**.
 - Sai mật khẩu hoặc tài khoản bị Admin khóa -> thoát ngay với mã lỗi `3` và không cài gì vào máy.

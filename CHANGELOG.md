@@ -4,6 +4,20 @@ Bản mới nhất ở trên. Viết trong `orchestrator/cli_whatsnew.py`, tệp
 
 # CLI
 
+## 0.2.10 (trên máy chủ phân phối: 1.3.5)
+
+**Có gì mới**
+- Vẽ sơ đồ kiến trúc mô hình học máy ra PNG và SVG, chạy trên máy bạn, không cần mạng.
+- Có sẵn hơn 40 kiến trúc: YOLO v1 tới v12, ResNet, VGG, U-Net, Transformer, BERT, GPT-2, LLaMA, Qwen3, ViT, Whisper, Mamba, Stable Diffusion…
+- Vẽ được từ mô hình của bạn: ONNX, `config.json` của Hugging Face, YAML của YOLO, JSON của Keras, kết quả `print(model)` của PyTorch.
+- Agent hoặc IDE khác dùng được qua MCP: công cụ `draw_architecture`.
+
+**Cách dùng**
+- Từ terminal: `agent_office_cli draw yolo11m`, xem danh sách: `agent_office_cli draw --list`
+- Từ tệp của bạn: `agent_office_cli draw --file model.onnx --out so-do.png`. Tệp chỉ được đọc, không chạy; tệp trọng số `.pt`, `.pth`, `.pkl` bị từ chối vì có thể chứa mã.
+- Trong phiên CLI: `/draw resnet50`, hoặc nhờ trợ lý, ví dụ "vẽ kiến trúc mô hình trong model.py". Trường hợp này trợ lý đọc mã rồi tự dựng sơ đồ, nên hãy đối chiếu lại.
+- Cho agent khác: thêm máy chủ MCP `agent_office_cli mcp-serve --tools draw_architecture`.
+
 ## 0.2.9 (trên máy chủ phân phối: 1.3.4)
 
 **Có gì mới**
@@ -46,6 +60,19 @@ Bản mới nhất ở trên. Viết trong `orchestrator/cli_whatsnew.py`, tệp
 - Đã cài bản 0.2.5 trở về trước bằng npm: gỡ bằng `npm uninstall -g @kaka2k1/agent-office-cli`, rồi cài lại theo README.
 
 # Trang chat
+
+## 31/12/2026 (vẽ kiến trúc mô hình)
+
+**Có gì mới**
+- Vẽ sơ đồ kiến trúc mô hình học máy ngay trong đoạn chat, có tên khối, kích thước và mũi tên nối.
+- Có sẵn hơn 40 kiến trúc: YOLO, ResNet, U-Net, Transformer, BERT, GPT-2, LLaMA, Qwen3, ViT, Whisper, Stable Diffusion…
+- Vẽ được từ mô hình của bạn: tệp ONNX, `config.json`, YAML của YOLO, JSON của Keras, kết quả `print(model)`.
+
+**Cách dùng**
+- Nhắn, ví dụ "vẽ kiến trúc YOLO11m" hoặc "vẽ kiến trúc transformer".
+- Mô hình của bạn: đính kèm tệp rồi nhắn "vẽ kiến trúc mô hình này", hoặc dán thẳng kết quả `print(model)`.
+- Sửa sơ đồ vừa vẽ: nhắn tiếp, ví dụ "thêm một lớp dropout trước head".
+- Bấm vào hình để phóng to, bấm "Tải về" để lưu PNG. Sơ đồ nào do AI tự dựng thì dưới hình có ghi rõ, hãy đối chiếu trước khi dùng.
 
 ## 31/12/2026 (tải về và ghi nhớ)
 

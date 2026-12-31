@@ -12,6 +12,7 @@ Groups:
 from __future__ import annotations
 
 import ast
+import contextlib
 import copy
 import csv
 import difflib
@@ -302,6 +303,15 @@ _COMPUTER_ACTION_NAMES = ["screenshot", "click", "double_click", "right_click", 
                           "window_list", "clipboard_get", "clipboard_set", "a11y_tree"]
 
 TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
+    "draw_architecture": {
+        "type": "object",
+        "properties": {
+            "model": {"type": "string", "description": "Name of a known architecture, e.g. yolo11m, resnet50, transformer, llama, unet."},
+            "file": {"type": "string", "description": "Model file inside the repo: .onnx, Hugging Face config.json, Ultralytics .yaml, Keras .json, or print(model) saved as .txt."},
+            "diagram": {"type": "object", "description": "Your own diagram: {title, note, nodes:[{id, kind, name, sub, out, group}], edges:[[from, to]]}."},
+            "out": {"type": "string", "description": "File name to write (without it: kien-truc-<title>)."},
+        },
+    },
     # Group 1: Search & Read
     "glob": {
         "type": "object",
@@ -729,6 +739,12 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 TOOL_DESCRIPTIONS: dict[str, str] = {
+    "draw_architecture": (
+        "Draw the architecture of a machine-learning model as a block diagram; writes a PNG and an SVG file into the repo and returns their names. "
+        "Give exactly one of: `model` (known: YOLO v1/3/5/8/9c/10/11/12, ResNet, VGG, MobileNet, EfficientNet, DenseNet, U-Net, Mask R-CNN, DETR, Transformer, BERT, T5, GPT-2, LLaMA, Qwen3, Mistral, Mamba, Whisper, ViT, "
+        "Swin, CLIP, Stable Diffusion, GAN, VAE, LSTM...), `file` (the user's own model file, read without running it), or `diagram` for any other model, "
+        "for example one defined in source code: read the code first, then list the blocks in computing order. "
+        "`kind` is one of input, output, conv, block, attn, norm, pool, up, merge, fc, embed, other."),
     "glob": "Find files matching a glob pattern inside the repository.",
     "ls": "List files and directories inside the repository.",
     "repo_map": "Fast 1-call AST symbol map of repository files (classes/functions) to orient quickly in large codebases.",
@@ -789,6 +805,7 @@ _CANONICAL_TOOLS: tuple[str, ...] = (
     "mcp_bridge",
     "skill",
     "schedule",
+    "draw_architecture",
     "finish",
 )
 
@@ -819,6 +836,15 @@ _OFFICE_EXT = (".docx", ".xlsx", ".pptx", ".pdf", ".doc", ".xls", ".odt", ".ods"
 _OFFICE_WORDS = re.compile(r"\b(docx|xlsx|pptx|pdf|word|excel|powerpoint|spreadsheet|bảng tính|văn bản)\b", re.I)
 
 
+_ARCH_WORDS = re.compile(r"(?i)\b(?:vẽ|draw|diagram|sketch|visuali[sz]e|minh h[oọ]a|sơ đồ|kiến trúc|architecture)\b")
+_ARCH_MODEL = re.compile(r"(?i)\b(?:mô hình|model|mạng nơ-?ron|neural|network|onnx|pytorch|torch|keras|yolo\w*|\w*net\d*|transformer|bert|gpt\S*|llama|vit|lstm|gan|vae|cnn|draw_architecture)\b")
+
+
+def _draw_tool_to_drop(task: str) -> set[str]:
+    """`draw_architecture` is sent only when the words ask for the picture of a model."""
+    return set() if _ARCH_WORDS.search(task or "") and _ARCH_MODEL.search(task or "") else {"draw_architecture"}
+
+
 def relevant_tool_names(repo: Path, task: str, *, mcp: bool = False, skills: bool = False,
                         scan_limit: int = 4000) -> set[str] | None:
     """Tools whose schema is worth sending for this session (decided once, so the prompt prefix stays byte-stable).
@@ -845,8 +871,8 @@ def relevant_tool_names(repo: Path, task: str, *, mcp: bool = False, skills: boo
     except OSError:
         return None
     if n > scan_limit:
-        return None          # big repo: not worth guessing, keep the full set
-    drop = set()
+        return set(_CANONICAL_TOOLS) - _draw_tool_to_drop(task)          # big repo: not worth guessing, keep the rest
+    drop = _draw_tool_to_drop(task)
     if not office:
         drop |= {"office_search_read", "office_edit"}
     if not notebook:
@@ -4177,6 +4203,36 @@ def _tool_computer_action(state: ToolSessionState, args: dict[str, Any]) -> dict
     return run_computer_action(state, args)
 
 
+def _tool_draw_architecture(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
+    from . import arch_tool
+    from .archdraw import ArchError
+    given = [k for k in ("model", "file", "diagram") if args.get(k)]
+    if len(given) != 1:
+        return {"ok": False, "error": "Give exactly one of `model`, `file` or `diagram`.", "known_models": arch_tool.known()}
+    if state.plan_mode:
+        return {"ok": False, "error": "plan_mode is active: draw_architecture writes files; it is blocked until record_plan or exit_plan_mode.", "blocked": True}
+    file = None
+    if args.get("file"):
+        file = _safe_repo_path(state.repo, args["file"])
+        rel = _rel_posix(state.repo, file)
+        if file.name in FORBIDDEN_FILENAMES or any(rel == d or rel.startswith(d + "/") for d in _read_denied_paths(state)):
+            return {"ok": False, "error": f"không được đọc '{args['file']}'", "blocked": True}
+    out = str(args.get("out") or "")
+    folder = _safe_repo_path(state.repo, out or "x").parent          # raises for a path outside the repo
+
+    def refused(p: Path) -> str | None:
+        return f"Refused: '{p.name}' is protected." if _is_protected_path(state, p) else protected_write_reason(state.repo, p)
+    try:
+        spec = arch_tool.diagram(str(args.get("model") or ""), file, args.get("diagram"))
+        paths = arch_tool.save(spec, folder, Path(out).name, refused)
+    except (ArchError, OSError) as exc:
+        more = " Any other model: read its code or paper and pass `diagram` with nodes and edges." if given == ["model"] else ""
+        return {"ok": False, "error": str(exc)[:900] + more}
+    files = [_rel_posix(state.repo, p) for p in paths]
+    state.created_files.update(files)
+    return arch_tool.result(spec, files)
+
+
 def _tool_schedule(state: ToolSessionState, args: dict[str, Any]) -> dict[str, Any]:
     from .cli_background import ReplScheduler, get_active_scheduler
 
@@ -4264,6 +4320,7 @@ _TOOL_HANDLERS: dict[str, Callable[[ToolSessionState, dict[str, Any]], dict[str,
     "mcp_bridge": _tool_mcp_bridge,
     "skill": _tool_skill,
     "schedule": _tool_schedule,
+    "draw_architecture": _tool_draw_architecture,
     "finish": _tool_finish,
 }
 
@@ -4273,6 +4330,9 @@ def dispatch_cli_tool(state: ToolSessionState, name: str, args: dict[str, Any] |
     with state._lock:  # noqa: SLF001
         state.tools_invoked.append(name)
     payload = copy.deepcopy(args) if isinstance(args, dict) else ({} if args is None else args)
+    if name == "draw_architecture" and isinstance(payload, dict) and isinstance(payload.get("diagram"), str):
+        with contextlib.suppress(ValueError):
+            payload["diagram"] = json.loads(payload["diagram"] or "null") or {}
 
     ok_schema, schema_err = validate_tool_args(name, payload)
     if not ok_schema:
