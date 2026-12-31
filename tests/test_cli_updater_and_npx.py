@@ -103,3 +103,19 @@ def test_agy_style_slash_commands(tmp_path: Path, monkeypatch) -> None:
     handled, task = cli._apply_slash_workflow(args, "/grill-me API design")
     assert handled is True and task is not None and "[GRILL_ME]" in task
     assert args.permission_mode == "plan"
+
+
+def test_npm_launcher_runs_the_copy_that_update_upgrades(tmp_path: Path) -> None:
+    """31/12: `update` upgraded the runtime, but the launcher went on running the old files of the npm package."""
+    root = Path(__file__).resolve().parents[1]
+    venv_bin = tmp_path / "runtime" / f"v{CLI_VERSION}" / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    (venv_bin / "python").symlink_to(sys.executable)
+    (venv_bin / "agent_office_cli").write_text("#!/bin/sh\necho upgraded copy \"$@\"\n")
+    (venv_bin / "agent_office_cli").chmod(0o755)
+    (venv_bin.parent.parent / ".ready").write_text("ok\n")
+    env = {**os.environ, "AO_CLI_HOME": str(tmp_path)}
+    env.pop("AO_CLI_PYTHON", None)
+    for args in (["--version"], ["doctor"]):
+        out = subprocess.run(["node", str(root / "bin" / "agent_office_cli.js"), *args], capture_output=True, text=True, env=env)
+        assert out.stdout.strip() == f"upgraded copy {args[0]}"

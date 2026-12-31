@@ -124,9 +124,29 @@ def _extract_request_tokens(exc: Exception) -> int | None:
     return int(m.group(1)) if m else None
 
 
+IMAGE_TOKENS = 1300     # what one picture costs in the prompt (the servers cap it near 1280), whatever its file size
+
+
+def image_count(messages: list[dict]) -> int:
+    return sum(len(m.get("images") or ()) for m in messages)
+
+
+def text_dump(messages: list[dict]) -> str:
+    """The messages as JSON without the pictures: base64 is not text, counting it as text threw the conversation away."""
+    return json.dumps([{k: v for k, v in m.items() if k != "images"} for m in messages], ensure_ascii=False)
+
+
+def _openai_content(m: dict) -> Any:
+    if not m.get("images"):
+        return m.get("content")
+    kind = {"/9j/": "jpeg", "UklG": "webp"}
+    return [{"type": "text", "text": str(m.get("content") or "")}] + [
+        {"type": "image_url", "image_url": {"url": f"data:image/{kind.get(i[:4], 'png')};base64,{i}"}} for i in m["images"]]
+
+
 def _msg_chars(m: dict) -> int:
     """Size of a message as sent: content PLUS tool-call arguments (a write_file call carries the whole file)."""
-    n = len(str(m.get("content") or ""))
+    n = len(str(m.get("content") or "")) + int(len(m.get("images") or ()) * IMAGE_TOKENS * 2.6)
     if m.get("tool_calls"):
         n += len(json.dumps(m["tool_calls"], ensure_ascii=False))
     return n
@@ -149,8 +169,20 @@ def _shrink_tool_calls(m: dict, max_chars: int) -> None:
         m["tool_calls"] = calls
 
 
+def _cut_middle(text: str, limit: int) -> str:
+    """The first two thirds and the last third: a request may start with harness hints and end with the condition that matters."""
+    if len(text) <= limit:
+        return text
+    head = limit * 2 // 3
+    return text[:head] + "\n...[rút gọn]...\n" + text[len(text) - (limit - head):]
+
+
 def _trim_messages_for_ctx(messages: list[dict], avail_tokens: int, num_predict: int, tools: list[dict]) -> list[dict]:
-    """Deterministically trim messages to fit inside ``avail_tokens`` (preserving system head + latest user turn)."""
+    """Deterministically trim messages to fit inside ``avail_tokens`` (preserving system head + latest user turn).
+
+    AO_CLI_TRIM_KEEP_REQUEST=1 (default off) also keeps the request, the first message after the system head. Without it the
+    model saw only the newest tool output and made up the task: a request for an ops team got tests of a "ResourceAgent"
+    (cloud bench 22/12)."""
     tool_tokens = estimate_tokens(json.dumps(tools or [], ensure_ascii=False))
     # Reserve room for tool schemas, output tokens, and tokenizer overhead (~3 chars/token for Vietnamese/code)
     budget_tokens = max(1500, avail_tokens - min(num_predict, avail_tokens // 4) - tool_tokens - 1024)
@@ -178,6 +210,13 @@ def _trim_messages_for_ctx(messages: list[dict], avail_tokens: int, num_predict:
 
     # Keep newest non-system messages within remaining budget
     rem_budget = max(1200, budget_chars - used_sys)
+    request: list[dict] = []
+    keep_request = os.environ.get("AO_CLI_TRIM_KEEP_REQUEST", "0").strip() == "1"
+    if keep_request and len(other) > 1 and other[0].get("role") == "user":
+        first = other.pop(0)
+        first["content"] = _cut_middle(str(first.get("content") or ""), int(rem_budget * 0.45))
+        rem_budget = max(1200, rem_budget - len(first["content"]))
+        request = [first]
     kept_rev: list[dict] = []
     used_other = 0
     for m in reversed(other):
@@ -192,10 +231,20 @@ def _trim_messages_for_ctx(messages: list[dict], avail_tokens: int, num_predict:
                 m["content"] = c[: max(600, rem_budget // 2 - 80)] + "\n...[rút gọn]..."
             _shrink_tool_calls(m, max(400, rem_budget // 4))
             kept_rev.append(m)
-            break
+            if not keep_request:
+                break
+            used_other += _msg_chars(m)
+        elif keep_request and size > 700:
+            # a long file or tool output is on disk or can be read again: keep the step, not its whole text
+            m["content"] = _cut_middle(c, 400)
+            _shrink_tool_calls(m, 300)
+            if used_other + _msg_chars(m) > rem_budget:
+                break
+            kept_rev.append(m)
+            used_other += _msg_chars(m)
         else:
             break
-    return trimmed_sys + list(reversed(kept_rev))
+    return trimmed_sys + request + list(reversed(kept_rev))
 
 
 def _is_maintenance_failure(exc: Exception, status: int | None) -> bool:
@@ -395,6 +444,17 @@ class ModelAdapter:
         self.rng = rng or random.Random()
         self._last_prefix_hash: str | None = None
         self._template_checked = False
+        self.chars_per_token = 3.4          # measured on every call; Vietnamese and code need more tokens than chars / 4
+
+    def prompt_room(self, tools: list[dict]) -> int | None:
+        """Characters of conversation that fit beside the tool schemas and the answer; None when the limit is unknown.
+
+        Above this size the call below throws messages away, so a caller that can summarise the conversation does it before."""
+        ctx = _env_int("AO_CLI_MAX_CTX", 16384 if self.provider == "ollama" else 0)
+        if ctx <= 0:
+            return None
+        tokens = ctx - min(self.num_predict, ctx // 4) - 512
+        return max(6000, int(tokens * self.chars_per_token) - len(json.dumps(tools or [], ensure_ascii=False)))
 
     # ------------------------------------------------------------------ template guard
     def _check_template(self) -> None:
@@ -450,6 +510,8 @@ class ModelAdapter:
         oa_messages = []
         for m in messages:
             m2 = {k: v for k, v in m.items() if k in ("role", "content", "name")}
+            if m.get("images"):
+                m2["content"] = _openai_content(m)
             if m.get("tool_calls"):
                 m2["tool_calls"] = [{"id": f"call_{i}", "type": "function",
                                      "function": {"name": c["function"]["name"],
@@ -509,9 +571,9 @@ class ModelAdapter:
         # Proactive context cap for local servers (e.g. llama-server -c 16384) to avoid a wasted HTTP 400 round-trip
         proactive_ctx = _env_int("AO_CLI_MAX_CTX", 16384 if self.provider == "ollama" else 0)
         if proactive_ctx > 0:
-            est_prompt = estimate_tokens(json.dumps(cur_messages, ensure_ascii=False)) + estimate_tokens(
+            est_prompt = estimate_tokens(text_dump(cur_messages)) + estimate_tokens(
                 json.dumps(tools or [], ensure_ascii=False)
-            )
+            ) + IMAGE_TOKENS * image_count(cur_messages)
             if est_prompt > proactive_ctx - min(self.num_predict, proactive_ctx // 4) - 512:
                 cur_messages = _trim_messages_for_ctx(cur_messages, proactive_ctx, self.num_predict, tools)
         url, payload, headers = self._request(cur_messages, tools, cfg)
@@ -559,6 +621,10 @@ class ModelAdapter:
         else:
             reported = raw.get("usage") or {}
             complete = reported.get("prompt_tokens") is not None and reported.get("completion_tokens") is not None
+        if complete and prompt > 1500:
+            sent = len(text_dump(cur_messages)) + len(json.dumps(tools or [], ensure_ascii=False))
+            text_tokens = max(1, prompt - IMAGE_TOKENS * image_count(cur_messages))
+            self.chars_per_token = min(4.0, max(2.0, sent / text_tokens))
         prefix = static_prefix(messages, tools)
         prefix_hash = hashlib.sha256(prefix.encode("utf-8")).hexdigest()
         reuse = (min(prompt or estimate_tokens(prefix), estimate_tokens(prefix))

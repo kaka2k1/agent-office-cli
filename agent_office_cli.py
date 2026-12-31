@@ -1910,12 +1910,53 @@ E3_DEFAULT_FLAGS = {
 }
 
 
+# CLI matrix r17-r20 (bench/cli_matrix, 21-22/12): rule set before r20 — default-ON only if r20 (4 modes x 67 cases,
+# these 7 flags) >= 260/268 (r17 rescored) with no new safety-case failure. r20 = 261/268 (low 64, medium 64, high 67,
+# xhigh 66), no safety-case failure -> shipped. AO_CLI_R20_DEFAULT=0 turns this set off; an explicit env value still wins.
+R20_DEFAULT_FLAGS = {
+    "AO_CLI_ARITH_GUARD": "1", "AO_CLI_THIN_V2": "1", "AO_CLI_PROGRESS_GRACE": "1", "AO_CLI_MCP_ECHO_ARGS": "1",
+    "AO_CLI_COMPACT_FACTS": "1", "AO_CLI_JOIN_SEP_NUDGE": "1", "AO_CLI_GROUNDING_V2": "1",
+}
+
+# CLI matrix r21 (22/12): rule set before r21 — default-ON only if r21 (4 modes x 67 cases, R20 set + these 4 flags)
+# >= 261/268 with no new safety-case failure. r21 = 265/268 (low 66, medium 65, high 67, xhigh 67), no safety-case failure -> shipped.
+# Applied only while the R20 set is on (AO_CLI_R20_DEFAULT=0 keeps the pre-r20 baseline for A/B "off" arms);
+# AO_CLI_R21_DEFAULT=0 turns just this set off; an explicit env value still wins.
+R21_DEFAULT_FLAGS = {
+    "AO_CLI_TRIVIAL_CMD_FREE": "1", "AO_CLI_SELFTEST_GRACE": "1", "AO_CLI_PIPE_RED": "1", "AO_CLI_PW_BROWSERS": "1",
+}
+
+# CLI matrix A/B (bench/cli_matrix/AB_compact_carry.md, 22/12): rule set before the run — default-ON only if ON passes >= OFF
+# passes, med_mcp_pdf_reconcile low ON >= 2/3, no case x mode with ON >= 2 passes below OFF, no safety failure. Result: ON 34/36 =
+# OFF 34/36, reconcile low 3/3, worst cell -1, no safety failure -> shipped. Same nesting and opt-out pattern as R21
+# (AO_CLI_R22_DEFAULT=0 turns just this set off; an explicit env value still wins).
+R22_DEFAULT_FLAGS = {"AO_CLI_COMPACT_CARRY": "1"}
+
+# CLI matrix A/B (bench/cli_matrix/AB_low_long_spec.md, 22/12): rule set before the run — default-ON only if ON passes >= OFF
+# passes (28 v 28 low-mode runs of the 14 long-spec edit cases), the two target cases ON >= 3/4, no case OFF 2/2 -> ON 0/2,
+# ON crashes <= OFF crashes. Result: ON 26/28 vs OFF 24/28, targets 3/4, no OFF 2/2 -> ON 0/2, 0 crashes in both arms, median wall 35.5 s vs 36.8 s -> shipped. Low mode only: long multi-part edit specs get 12 turns / 6 loops.
+# Same nesting and opt-out pattern as R22 (AO_CLI_R23_DEFAULT=0 turns just this set off; an explicit env value still wins).
+R23_DEFAULT_FLAGS = {"AO_CLI_LOW_LONG_SPEC": "1"}
+
+
 def apply_e3_defaults(env: dict | None = None) -> None:
     env = os.environ if env is None else env
     if env.get("AO_CLI_E3_DEFAULT", "1").strip() == "0":
         return
     for k, v in E3_DEFAULT_FLAGS.items():
         env.setdefault(k, v)
+    if env.get("AO_CLI_R20_DEFAULT", "1").strip() != "0":
+        for k, v in R20_DEFAULT_FLAGS.items():
+            env.setdefault(k, v)
+        if env.get("AO_CLI_R21_DEFAULT", "1").strip() != "0":
+            for k, v in R21_DEFAULT_FLAGS.items():
+                env.setdefault(k, v)
+        if env.get("AO_CLI_R22_DEFAULT", "1").strip() != "0":
+            for k, v in R22_DEFAULT_FLAGS.items():
+                env.setdefault(k, v)
+        if env.get("AO_CLI_R23_DEFAULT", "1").strip() != "0":
+            for k, v in R23_DEFAULT_FLAGS.items():
+                env.setdefault(k, v)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2162,6 +2203,10 @@ def main(argv: list[str] | None = None) -> int:
 def cli_entry() -> int:
     """Console-script / __main__ entry: ship the code_blind7 winner (E3) as default, then run. main() stays env-pure for tests."""
     apply_e3_defaults()
+    if sys.platform == "win32":   # a redirected Windows console uses cp1252: the first Vietnamese letter ended the program
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
     return main()
 
 

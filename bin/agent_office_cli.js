@@ -35,6 +35,13 @@ function venvPython(venvDir) {
     : path.join(venvDir, "bin", "python");
 }
 
+// The command installed inside the isolated runtime. `agent_office_cli update` upgrades that copy, so it is the one to run:
+// running the .py file of this npm package kept the old version after a successful update (fixed in 0.2.7).
+function installedCli(py) {
+  const cli = path.join(path.dirname(py), IS_WIN ? "agent_office_cli.exe" : "agent_office_cli");
+  return fs.existsSync(cli) ? cli : null;
+}
+
 function cmdExists(bin, args = ["--version"]) {
   const r = spawnSync(bin, args, { stdio: "ignore", shell: false });
   return !r.error && r.status === 0;
@@ -261,7 +268,8 @@ function buildSafeEnv() {
 async function main() {
   const args = process.argv.slice(2);
 
-  if (args.length === 1 && (args[0] === "-V" || args[0] === "--version")) {
+  const readyCli = !process.env.AO_CLI_PYTHON && fs.existsSync(READY_MARKER) ? installedCli(venvPython(VENV_DIR)) : null;
+  if (!readyCli && args.length === 1 && (args[0] === "-V" || args[0] === "--version")) {
     console.log(`agent_office_cli ${VERSION} (npx wrapper)`);
     process.exit(0);
   }
@@ -289,7 +297,8 @@ async function main() {
   const py = ensureRuntime();
   const env = buildSafeEnv();
   const cliEntry = path.join(PKG_ROOT, "agent_office_cli.py");
-  const child = spawnSync(py, [cliEntry, ...args], {
+  const cli = process.env.AO_CLI_PYTHON ? null : installedCli(py);
+  const child = spawnSync(cli || py, cli ? args : [cliEntry, ...args], {
     stdio: "inherit",
     env,
     shell: false,

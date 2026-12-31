@@ -97,6 +97,20 @@ def _is_test_file(path: str) -> bool:
     return name.startswith("test_") or name.endswith("_test.py") or "/tests/" in f"/{path}"
 
 
+def verification_events(steps: list[str]) -> dict:
+    """Retain check ordering independently of the human-readable trace tail."""
+    events = []
+    for i, line in enumerate(steps):
+        match = re.match(r"^\[tool\] \S+ (write_file|edit_file|multi_edit|apply_patch|finish) ok=True(?:\s|$)", line)
+        if match:
+            events.append([i, "finish" if match[1] == "finish" else "edit"])
+        elif line.startswith("[auto-check]"):
+            result = re.search(r"\bpassed=(True|False)\b", line)
+            if result:
+                events.append([i, "pass" if result[1] == "True" else "fail"])
+    return {"steps_total": len(steps), "verification_events": events}
+
+
 def run_harness(task: dict, ws: Path, model: str, mode: str) -> dict:
     t0 = time.monotonic()
     error = None
@@ -118,7 +132,7 @@ def run_harness(task: dict, ws: Path, model: str, mode: str) -> dict:
     except Exception as exc:  # noqa: BLE001
         status, error, tools = "error", f"{type(exc).__name__}: {exc}"[:200], []
     return {"wall_s": round(time.monotonic() - t0, 1), "status": status, "error": error, "tools": tools,
-            "steps": steps[-60:], **diag, "telemetry": runner.telemetry.to_dict()}
+            "steps": steps[-60:], **verification_events(steps), **diag, "telemetry": runner.telemetry.to_dict()}
 
 
 def aggregate(rows: list[dict]) -> dict:

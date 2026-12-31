@@ -1,111 +1,197 @@
 # Agent Office CLI (`agent_office_cli`)
 
-Security-first local LLM coding agent CLI for **Windows & Linux**, powered by the deterministic **`E4_LEAN`** harness (SHA-256 verification receipts, transactional `compile()`-checked Python edits, lean tool schemas, pre-dispatch Safeguard, and fail-closed OS sandboxing).
+Trợ lý lập trình chạy trong terminal: đọc và sửa code, chạy lệnh và test, tra cứu web, điều khiển trình duyệt. Dùng được với model chạy trên máy bạn (Ollama) hoặc qua máy chủ có tài khoản.
+
+- [Cài trên Linux](#1-cài-trên-linux)
+- [Cài trên Windows](#2-cài-trên-windows)
+- [Đăng nhập và chạy lần đầu](#3-đăng-nhập-và-chạy-lần-đầu)
+- [Cập nhật](#4-cập-nhật)
+- [Điều khiển trình duyệt](#5-điều-khiển-trình-duyệt-tuỳ-chọn)
+- [Lỗi thường gặp](#6-lỗi-thường-gặp)
+- [Gỡ cài đặt](#7-gỡ-cài-đặt)
 
 ---
 
-## 1. Cài đặt & Chạy nhanh (Quick Start)
+## 1. Cài trên Linux
 
-### Chạy trực tiếp qua `npx` (không cần cài trước, an toàn 0 `postinstall` script)
+Chạy lần lượt từng khối lệnh. Không cần cài sẵn Python, Node.js hay Git.
+
+**Bước 1. Cài `bubblewrap`.** CLI chạy mọi lệnh trong hộp cát của `bubblewrap`; thiếu nó, CLI từ chối chạy lệnh.
+
 ```bash
-# Kiểm tra môi trường, Python, sandbox & phiên bản:
-npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.11 doctor
-
-# Mở giao diện coding agent tương tác (REPL):
-npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.11
-
-# Hoặc chạy nhanh 1 tác vụ trực tiếp trên repo hiện tại:
-npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.11 --repo . "/auto Fix failing unit tests"
+sudo apt-get update && sudo apt-get install -y bubblewrap curl
 ```
 
-### Cài Global (để gõ thẳng lệnh `agent_office_cli` ở bất kỳ đâu)
+Fedora: `sudo dnf install -y bubblewrap curl`. Arch: `sudo pacman -S bubblewrap curl`.
+
+**Bước 2. Cài `uv`** (trình cài đặt Python), rồi mở lại terminal.
+
 ```bash
-npm install -g --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.11
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+**Bước 3. Cài CLI.**
+
+```bash
+uv tool install --python 3.12 https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.7/agent_office_cli-0.2.7-py3-none-any.whl
+```
+
+**Bước 4. Kiểm tra.**
+
+```bash
 agent_office_cli --version
 agent_office_cli doctor
 ```
 
-### Lưu ý riêng theo hệ điều hành
-- **Linux / macOS (Khuyến nghị):** Cài `bubblewrap` một lần để bật OS sandbox fail-closed mặc định (`AO_CLI_SANDBOX=bwrap`):
-  ```bash
-  sudo apt-get update && sudo apt-get install -y bubblewrap
-  ```
-- **Windows (PowerShell / CMD):**
-  - *An toàn nhất cho repo lạ:* Chạy trong **WSL2 (Ubuntu + `bubblewrap`)** hoặc **Docker**:
-    ```powershell
-    docker run --rm -it --cap-drop=ALL --security-opt=no-new-privileges `
-      -v "${PWD}:/workspace" -w /workspace `
-      -e AO_OLLAMA_URL=http://host.docker.internal:11434 `
-      python:3.12-slim bash -lc "pip install -q git+https://github.com/kaka2k1/agent-office-cli.git@v0.1.11 && agent_office_cli --sandbox off --repo /workspace '/auto Fix tests'"
-    ```
-  - *Windows native (chỉ nên dùng cho repo tin cậy của bạn):* Cần Python 3.10+ (`winget install astral-sh.uv` hoặc Python từ python.org), chạy trực tiếp bằng `npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.11`.
+Dòng `bubblewrap (bwrap)` phải hiện một đường dẫn, không phải `MISSING`.
+
+**Chỉ với Ubuntu 24.04 trở lên cài thẳng trên máy (WSL2 không cần):** hệ điều hành mặc định chặn hộp cát. Chạy thêm một lần:
+
+```bash
+sudo apt-get install -y apparmor-profiles
+sudo ln -s /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+bwrap --ro-bind / / true && echo "Hộp cát chạy được"
+```
 
 ---
 
-## 2. Đăng nhập User/Password trước khi cài đặt & Web Admin UI
+## 2. Cài trên Windows
 
-Bạn có thể yêu cầu **bắt buộc đăng nhập Username + Password trước khi CLI tạo venv/cài đặt**, và quản trị toàn bộ tài khoản qua giao diện web tích hợp sẵn (`/admin/cli-users`).
+Hãy cài CLI **bên trong WSL2** (Linux chạy trong Windows). CLI cần shell của Linux để chạy lệnh và test, nên trên Windows thuần nó chỉ hỏi đáp, đọc và sửa file được.
 
-### 2.1. Khởi chạy Server Xác thực & Giao diện Web Admin (cho người quản trị)
-```bash
-# Linux / macOS:
-export AO_ADMIN_USER="admin"
-export AO_ADMIN_PASS="MatKhauAdminManh!2026"
-python3 -m orchestrator.cli_users_admin --host 0.0.0.0 --port 8787
+**Bước 1. Cài WSL2.** Mở **PowerShell** bằng quyền quản trị (Run as administrator):
+
+```powershell
+wsl --install -d Ubuntu
 ```
-Mở trình duyệt tại **`http://<server-ip>:8787/admin/cli-users`** để:
-- Tạo tài khoản mới (có nút **Random pass** tạo mật khẩu mạnh).
-- Khóa / Mở khóa tài khoản (khóa sẽ lập tức thu hồi mọi token đang hoạt động).
-- Đổi mật khẩu, thu hồi token, xóa tài khoản.
-- Xem nhật ký đăng nhập / cài đặt (`Audit Log`: thời gian, user, trạng thái OK/FAIL, IP, phiên bản CLI).
 
-*(Mật khẩu người dùng được băm bằng `scrypt` + salt ngẫu nhiên 16-byte; token lưu dạng SHA-256 trong SQLite quyền `0600`.)*
+Khởi động lại máy nếu được yêu cầu. Mở **Ubuntu** từ menu Start, đặt tên người dùng và mật khẩu cho Linux.
 
-### 2.2. Cài đặt & Chạy CLI với cổng đăng nhập bắt buộc (cho người dùng)
+**Bước 2. Cài CLI.** Trong cửa sổ **Ubuntu** (không phải PowerShell), làm đúng các bước ở [mục 1](#1-cài-trên-linux).
+
+**Bước 3. Mở dự án.** Ổ `C:` của Windows nằm ở `/mnt/c` trong Ubuntu:
+
 ```bash
-# Linux / macOS:
-export AO_CLI_AUTH_URL="http://<server-ip>:8787"
-npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.11 doctor
-
-# Windows PowerShell:
-$env:AO_CLI_AUTH_URL="http://<server-ip>:8787"
-npx --yes --ignore-scripts github:kaka2k1/agent-office-cli#v0.1.11 doctor
+cd /mnt/c/Users/<tên-của-bạn>/du-an
+agent_office_cli
 ```
-- CLI sẽ yêu cầu nhập `Username` và `Password` (ẩn ký tự) **trước khi tạo venv hay cài bất kỳ gói Python nào**.
-- Sai mật khẩu hoặc tài khoản bị Admin khóa -> thoát ngay với mã lỗi `3` và không cài gì vào máy.
-- Đăng nhập thành công -> lưu phiên tại `~/.agent-office/cli_session.json` (quyền `0600`). Kiểm tra hoặc đăng xuất bằng:
-  ```bash
-  agent_office_cli auth-status
-  agent_office_cli auth-logout
-  ```
+
+Dự án lớn chạy nhanh hơn nhiều nếu để trong thư mục của Linux, ví dụ `~/du-an`.
+
+### Không cài được WSL2
+
+Vẫn cài được trên Windows thuần để hỏi đáp, đọc và sửa file. **Không có hộp cát**, vì vậy chỉ mở dự án mà bạn tin tưởng. Trong PowerShell:
+
+```powershell
+winget install --id astral-sh.uv -e
+# Đóng PowerShell, mở lại, rồi chạy tiếp:
+uv tool install --python 3.12 https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.7/agent_office_cli-0.2.7-py3-none-any.whl
+uv tool update-shell
+# Đóng PowerShell và mở lại lần nữa:
+agent_office_cli doctor
+```
 
 ---
 
-## 3. Kết nối Model LLM (Ollama / llama-server / Gateway)
+## 3. Đăng nhập và chạy lần đầu
 
-Mặc định CLI kết nối tới **Ollama** tại `http://127.0.0.1:11434`. Bạn có thể trỏ tới server local hoặc remote bằng biến môi trường:
+**Cách A. Dùng máy chủ có tài khoản.** Người quản trị gửi riêng cho bạn địa chỉ máy chủ, tên tài khoản và khoá.
 
 ```bash
-# Linux / macOS:
-export AO_OLLAMA_URL="http://127.0.0.1:11434"
-export AO_CLI_LOCKED_MODEL="qwen3:30b-a3b"   # hoặc model bất kỳ bạn đã pull trong Ollama
-agent_office_cli --repo .
-
-# Windows PowerShell:
-$env:AO_OLLAMA_URL="http://127.0.0.1:11434"
-$env:AO_CLI_LOCKED_MODEL="qwen3:30b-a3b"
-agent_office_cli --repo .
-```
-
-Hoặc dùng gateway nội bộ có xác thực tài khoản:
-```bash
-agent_office_cli login
+agent_office_cli login --gateway <địa-chỉ-máy-chủ>
 agent_office_cli whoami
 ```
 
+**Cách B. Dùng Ollama trên máy bạn.**
+
+```bash
+export AO_OLLAMA_URL="http://127.0.0.1:11434"
+export AO_CLI_LOCKED_MODEL="qwen3:30b-a3b"   # một model bạn đã tải trong Ollama
+```
+
+**Chạy:**
+
+```bash
+cd du-an-cua-ban
+agent_office_cli                                         # chế độ trò chuyện
+agent_office_cli --repo . "Sửa test đang lỗi trong tests/test_api.py"   # làm một việc rồi thoát
+```
+
+Trong chế độ trò chuyện, gõ `/help` để xem các lệnh và `/quit` để thoát.
+
 ---
 
-## 4. Bộ Slash Commands kiểu `agy` (chạy trong REPL hoặc lệnh đơn)
+## 4. Cập nhật
+
+```bash
+agent_office_cli update
+agent_office_cli --version
+```
+
+CLI kiểm tra mã SHA-256 của bản tải về trước khi cài.
+
+**Nếu bạn đã cài bản 0.2.5 trở về trước bằng `npm`:** lệnh `update` của các bản đó báo thành công nhưng vẫn chạy bản cũ. Gỡ bản cũ rồi cài lại theo mục 1:
+
+```bash
+npm uninstall -g @kaka2k1/agent-office-cli
+```
+
+---
+
+## 5. Điều khiển trình duyệt (tuỳ chọn)
+
+Cài thêm Playwright và Chromium vào cùng chỗ với CLI:
+
+```bash
+uv tool install --python 3.12 --force --with playwright https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.7/agent_office_cli-0.2.7-py3-none-any.whl
+"$(uv tool dir)/agent-office-cli/bin/python" -m playwright install --with-deps chromium
+```
+
+Bật khi chạy:
+
+```bash
+agent_office_cli --allow-computer "Mở example.com và cho biết tiêu đề trang"
+```
+
+Muốn CLI điều khiển cả cửa sổ trên màn hình Linux (X11), cài thêm `sudo apt-get install -y xdotool`.
+
+---
+
+## 6. Lỗi thường gặp
+
+| Hiện tượng | Cách xử lý |
+|---|---|
+| `agent_office_cli: command not found` | Chạy `uv tool update-shell`, rồi mở lại terminal |
+| `Sandbox (fail-closed) không dựng được…` | Cài `bubblewrap`. Ubuntu 24.04 trở lên: làm thêm phần cuối mục 1 |
+| `LLM status: MAINTENANCE / OFFLINE` | Chưa đăng nhập, sai địa chỉ máy chủ, hoặc Ollama chưa chạy |
+| `Chưa đăng nhập` | Chạy `agent_office_cli login --gateway <địa-chỉ-máy-chủ>` |
+| `Playwright is not installed` hoặc `Chromium is not installed` | Làm mục 5 |
+| npm báo `EALLOWGIT` | npm 12 chặn cài từ GitHub. Dùng `uv` như mục 1, hoặc thêm `--allow-git=all` |
+
+### Cài bằng npm
+
+Cần Node.js 18+, Git và Python 3.10+ (hoặc `uv`). `--allow-git=all` cần cho npm 12:
+
+```bash
+npm install -g --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.7
+agent_office_cli doctor
+```
+
+---
+
+## 7. Gỡ cài đặt
+
+```bash
+uv tool uninstall agent-office-cli        # nếu cài bằng uv
+npm uninstall -g @kaka2k1/agent-office-cli   # nếu cài bằng npm
+```
+
+Thông tin đăng nhập nằm trong `~/.agent_office`, phần chạy của bản npm nằm trong `~/.agent-office`. Xoá hai thư mục này nếu bạn không dùng nữa.
+
+---
+
+## 8. Các lệnh trong chế độ trò chuyện
 
 Gõ `agent_office_cli` (hoặc `agent_office_cli --interactive`) để vào chế độ tương tác, rồi dùng các lệnh sau:
 
@@ -129,20 +215,48 @@ Gõ `agent_office_cli` (hoặc `agent_office_cli --interactive`) để vào ch�
 
 ---
 
-## 5. Tự động thông báo & Cập nhật phiên bản (SHA-256 Verified)
+## 9. Dành cho quản trị: bắt buộc đăng nhập trước khi cài (bản npm)
 
-- Mỗi khi bạn chạy `agent_office_cli`, CLI tự kiểm tra bản mới trên GitHub Releases (cache 12 giờ, timeout 2s không làm chậm, tắt bằng `AO_CLI_NO_UPDATE_CHECK=1`).
-- Khi có bản mới, CLI hiện thông báo và bạn chỉ cần chạy:
+Bạn có thể yêu cầu **bắt buộc đăng nhập Username + Password trước khi CLI tạo venv/cài đặt**, và quản trị toàn bộ tài khoản qua giao diện web tích hợp sẵn (`/admin/cli-users`).
+
+### 9.1. Khởi chạy Server Xác thực & Giao diện Web Admin (cho người quản trị)
+```bash
+# Linux / macOS:
+export AO_ADMIN_USER="admin"
+export AO_ADMIN_PASS="MatKhauAdminManh!2026"
+python3 -m orchestrator.cli_users_admin --host 0.0.0.0 --port 8787
+```
+Mở trình duyệt tại **`http://<server-ip>:8787/admin/cli-users`** để:
+- Tạo tài khoản mới (có nút **Random pass** tạo mật khẩu mạnh).
+- Khóa / Mở khóa tài khoản (khóa sẽ lập tức thu hồi mọi token đang hoạt động).
+- Đổi mật khẩu, thu hồi token, xóa tài khoản.
+- Xem nhật ký đăng nhập / cài đặt (`Audit Log`: thời gian, user, trạng thái OK/FAIL, IP, phiên bản CLI).
+
+*(Mật khẩu người dùng được băm bằng `scrypt` + salt ngẫu nhiên 16-byte; token lưu dạng SHA-256 trong SQLite quyền `0600`.)*
+
+### 9.2. Cài đặt & Chạy CLI với cổng đăng nhập bắt buộc (cho người dùng)
+```bash
+# Linux / macOS:
+export AO_CLI_AUTH_URL="http://<server-ip>:8787"
+npx --yes --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.7 doctor
+
+# Windows PowerShell:
+$env:AO_CLI_AUTH_URL="http://<server-ip>:8787"
+npx --yes --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.7 doctor
+```
+- CLI sẽ yêu cầu nhập `Username` và `Password` (ẩn ký tự) **trước khi tạo venv hay cài bất kỳ gói Python nào**.
+- Sai mật khẩu hoặc tài khoản bị Admin khóa -> thoát ngay với mã lỗi `3` và không cài gì vào máy.
+- Đăng nhập thành công -> lưu phiên tại `~/.agent-office/cli_session.json` (quyền `0600`). Kiểm tra hoặc đăng xuất bằng:
   ```bash
-  agent_office_cli update
+  agent_office_cli auth-status
+  agent_office_cli auth-logout
   ```
-- Trình cập nhật tải cả `.whl` lẫn **`SHA256SUMS.txt`**, kiểm tra khớp mã băm **SHA-256** rồi mới nâng cấp venv cô lập (`~/.agent-office/runtime/`). Nếu sai hash sẽ hủy ngay lập tức.
 
 ---
 
-## 6. Kiến trúc Bảo mật (Chống tấn công Supply-Chain & Prompt Injection)
+## 10. Kiến trúc Bảo mật (Chống tấn công Supply-Chain & Prompt Injection)
 
 1. **Zero npm dependencies & Zero `postinstall` scripts:** Miễn nhiễm với mã độc cài đặt npm; chạy an toàn với `--ignore-scripts`.
 2. **Isolated Python Runtime:** Cài gói Python vào `~/.agent-office/runtime/v<VERSION>/venv/` hoàn toàn tách biệt với Python hệ thống.
-3. **Fail-Closed OS Sandbox:** Trên Linux mặc định bắt buộc `bwrap` (`AO_CLI_SANDBOX=bwrap`); trên Windows native hiển thị cảnh báo và khuyên dùng WSL2/Docker cho repo không tin cậy.
+3. **Fail-Closed OS Sandbox:** Trên Linux mặc định bắt buộc `bwrap` (`AO_CLI_SANDBOX=bwrap`); Windows thuần không có hộp cát, hãy dùng WSL2.
 4. **Pre-Dispatch Safeguard + Transactional `compile()` Edit:** Chặn prompt injection & lộ bí mật trước khi gọi LLM, kiểm biên dịch Python trong RAM trước khi ghi xuống đĩa để không bao giờ làm hỏng file nguồn.

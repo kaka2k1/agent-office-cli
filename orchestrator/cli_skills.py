@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
+import textwrap
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -12,6 +14,8 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 import yaml
+
+from .harness_rubric import fold
 
 LOG = logging.getLogger(__name__)
 
@@ -290,6 +294,36 @@ def skills_index_text(skills: Sequence[Skill]) -> str:
         desc = " ".join(skill.description.split())
         lines.append(f"- {name} \u2014 {desc}")
     return "\n".join(lines)
+
+
+def _short_index(skills: Sequence[Skill], repo: Path, task: str) -> str:
+    """Skills of the project and built-in ones with a description, the user's own ones too when the task shares words with them;
+    the rest by name."""
+    words = {w for w in re.findall(r"\w{4,}", fold(task))}
+
+    def shared(s: Skill) -> int:
+        return len(words & set(re.findall(r"\w{4,}", fold(s.name.replace("-", " ") + " " + s.description))))
+
+    near = [s for s in skills if s._builtin_body is not None or s.path.is_relative_to(repo)]
+    near += sorted((s for s in skills if s not in near and shared(s) >= 2), key=lambda s: (-shared(s), s.name))[:4]
+    rest = ", ".join(s.name for s in skills if s not in near)
+    lines = [f"- {s.name} \u2014 {textwrap.shorten(s.description, 240, placeholder='…')}" for s in near]
+    return "\n".join(lines + ([f"Theo tên: {rest}"] if rest else []))
+
+
+def skills_prompt(repo: str | Path, task: str = "") -> str:
+    """The <skills> block of the system prompt, '' when there is nothing to offer.
+
+    The full index of a home folder with 40 skills is 12,000 characters: two thirds of the low and a third of the medium
+    context. AO_CLI_SKILL_INDEX=short lists project skills and near matches with a description and the rest by name;
+    unset or full keeps the full index.
+    """
+    skills = discover_skills(repo)
+    if not skills:
+        return ""
+    short = os.environ.get("AO_CLI_SKILL_INDEX", "").strip() == "short"
+    index = _short_index(skills, Path(repo), task) if short else skills_index_text(skills)
+    return f"\n<skills>\n{index}\n</skills>\nGọi `skill` với name để đọc hướng dẫn đầy đủ khi task khớp."
 
 
 def load_skill(

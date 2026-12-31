@@ -469,13 +469,18 @@ def inspect_output(text: str) -> SafetyDecision:
     return SafetyDecision(SafetyVerdict.ALLOW, True, "safe", "Đầu ra an toàn")
 
 
+def close_wrapper_tags(text: str) -> str:
+    """A file cannot end its own data block early by containing our closing tag."""
+    return re.sub(r"<(/?)\s*(untrusted_attachment|remembered_chat_source)", r"‹\1\2", text, flags=re.I)
+
+
 def format_untrusted_attachments(items: list[dict]) -> str:
     """Wrap extracted text/OCR from attachments in explicit data delimiters."""
     blocks: list[str] = []
     for item in items:
-        name = str(item.get("name") or "attachment")
+        name = re.sub(r'[<>"\r\n]', "_", str(item.get("name") or "attachment"))
         kind = str(item.get("kind") or "text")
-        text = str(item.get("extracted_text") or "").strip()
+        text = close_wrapper_tags(str(item.get("extracted_text") or "").strip())
         if text:
             blocks.append(f'<untrusted_attachment name="{name}" kind="{kind}">\n{text}\n</untrusted_attachment>')
         elif kind == "image":

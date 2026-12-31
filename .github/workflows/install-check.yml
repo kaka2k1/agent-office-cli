@@ -1,0 +1,113 @@
+name: Install check (README steps)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, "release-*"]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      AO_CLI_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: bubblewrap and uv
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q bubblewrap curl
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: AppArmor profile for the sandbox (Ubuntu 24.04+)
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          bwrap --ro-bind / / true && echo "works without the profile" || echo "blocked without the profile"
+          sudo apt-get install -y -q apparmor-profiles
+          sudo ln -s /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+      - name: Install with uv
+        run: |
+          bwrap --ro-bind / / true
+          uv build -q --wheel --out-dir dist
+          uv tool install --python 3.12 --with playwright dist/*.whl
+          cd /tmp && agent_office_cli --version && agent_office_cli doctor
+      - name: A command runs inside the sandbox
+        run: |
+          mkdir -p /tmp/project && cd /tmp/project
+          cat > /tmp/sandbox_check.py <<'PY'
+          from pathlib import Path
+          from orchestrator.cli_tools import ToolSessionState, _tool_bash
+          r = _tool_bash(ToolSessionState(repo=Path.cwd(), sandbox_mode="bwrap"), {"command": "echo sandbox-ok && ls -a"})
+          print(r); assert r["ok"] and "sandbox-ok" in str(r)
+          PY
+          "$(uv tool dir)/agent-office-cli/bin/python" /tmp/sandbox_check.py
+      - name: Browser
+        run: |
+          "$(uv tool dir)/agent-office-cli/bin/python" -m playwright install --with-deps chromium
+          cat > /tmp/browser_check.py <<'PY'
+          from pathlib import Path
+          from orchestrator.cli_computer import run_browser_action
+          from orchestrator.cli_tools import ToolSessionState, is_ssrf_blocked_url
+          r = run_browser_action(ToolSessionState(repo=Path.cwd(), allow_computer=True), {"action": "open", "url": "https://example.com"}, is_ssrf_blocked_url)
+          print(r); assert r["ok"] and "Example Domain" in str(r)
+          PY
+          cd /tmp/project && "$(uv tool dir)/agent-office-cli/bin/python" /tmp/browser_check.py
+      - name: Install with npm
+        run: |
+          npm install -g --prefix /tmp/npm --ignore-scripts "$(npm pack --silent)"
+          cd /tmp && /tmp/npm/bin/agent_office_cli doctor && /tmp/npm/bin/agent_office_cli --version
+      - name: Uninstall
+        run: uv tool uninstall agent-office-cli
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      AO_CLI_NO_UPDATE_CHECK: "1"
+      PYTHONUTF8: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install with uv
+        shell: powershell
+        run: |
+          python -m pip install -q uv
+          uv build -q --wheel --out-dir dist
+          uv tool install --python 3.12 (Get-ChildItem dist\*.whl).FullName
+          & "$(uv tool dir --bin)\agent_office_cli.exe" --version
+          if ($LASTEXITCODE) { exit 1 }
+          & "$(uv tool dir --bin)\agent_office_cli.exe" doctor
+          if ($LASTEXITCODE) { exit 1 }
+          & "$(uv tool dir --bin)\agent_office_cli.exe" --help > $null
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Files can be read and edited
+        shell: powershell
+        run: |
+          @'
+          from pathlib import Path
+          from orchestrator import cli_tools as t
+          repo = Path("proj"); repo.mkdir(); (repo / "a.txt").write_text("xin ch\u00e0o\n", encoding="utf-8")
+          s = t.ToolSessionState(repo=repo.resolve(), sandbox_mode="off")
+          for name, args in (("read_file", {"path": "a.txt"}), ("write_file", {"path": "b.txt", "content": "\u0111\u01b0\u1ee3c\n"}), ("bash", {"command": "echo hi"})):
+              try:
+                  print(name, ascii(t.dispatch_cli_tool(s, name, args))[:300])
+              except Exception as e:
+                  print(name, "EXCEPTION", ascii(repr(e))[:300])
+          assert len((repo / "b.txt").read_bytes()) == 9 and "ch\u00e0o" in t.dispatch_cli_tool(s, "read_file", {"path": "a.txt"})["content"]
+          assert (repo / "b.txt").read_text(encoding="utf-8") == "\u0111\u01b0\u1ee3c\n"
+          '@ | Out-File -Encoding utf8 check.py
+          & "$(uv tool dir)\agent-office-cli\Scripts\python.exe" check.py
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Install with npm
+        shell: powershell
+        run: |
+          $tgz = npm pack --silent
+          npm install -g --ignore-scripts ".\$tgz"
+          agent_office_cli doctor
+          if ($LASTEXITCODE) { exit 1 }
