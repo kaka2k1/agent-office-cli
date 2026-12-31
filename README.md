@@ -12,6 +12,8 @@ Trợ lý lập trình chạy trong terminal: đọc và sửa code, chạy lệ
 
 ---
 
+**Có gì mới ở từng phiên bản và cách dùng:** xem [CHANGELOG](CHANGELOG.md), hoặc gõ `/whatsnew` trong CLI (từ bản 0.2.8).
+
 ## 1. Cài trên Linux
 
 Chạy lần lượt từng khối lệnh. Không cần cài sẵn Python, Node.js hay Git.
@@ -33,7 +35,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 **Bước 3. Cài CLI.**
 
 ```bash
-uv tool install --python 3.12 https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.7/agent_office_cli-0.2.7-py3-none-any.whl
+uv tool install --python 3.12 https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.8/agent_office_cli-0.2.8-py3-none-any.whl
 ```
 
 **Bước 4. Kiểm tra.**
@@ -86,7 +88,7 @@ Vẫn cài được trên Windows thuần để hỏi đáp, đọc và sửa fi
 ```powershell
 winget install --id astral-sh.uv -e
 # Đóng PowerShell, mở lại, rồi chạy tiếp:
-uv tool install --python 3.12 https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.7/agent_office_cli-0.2.7-py3-none-any.whl
+uv tool install --python 3.12 https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.8/agent_office_cli-0.2.8-py3-none-any.whl
 uv tool update-shell
 # Đóng PowerShell và mở lại lần nữa:
 agent_office_cli doctor
@@ -144,7 +146,7 @@ npm uninstall -g @kaka2k1/agent-office-cli
 Cài thêm Playwright và Chromium vào cùng chỗ với CLI:
 
 ```bash
-uv tool install --python 3.12 --force --with playwright https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.7/agent_office_cli-0.2.7-py3-none-any.whl
+uv tool install --python 3.12 --force --with playwright https://github.com/kaka2k1/agent-office-cli/releases/download/v0.2.8/agent_office_cli-0.2.8-py3-none-any.whl
 "$(uv tool dir)/agent-office-cli/bin/python" -m playwright install --with-deps chromium
 ```
 
@@ -174,7 +176,7 @@ Muốn CLI điều khiển cả cửa sổ trên màn hình Linux (X11), cài th
 Cần Node.js 18+, Git và Python 3.10+ (hoặc `uv`). `--allow-git=all` cần cho npm 12:
 
 ```bash
-npm install -g --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.7
+npm install -g --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.8
 agent_office_cli doctor
 ```
 
@@ -238,11 +240,11 @@ Mở trình duyệt tại **`http://<server-ip>:8787/admin/cli-users`** để:
 ```bash
 # Linux / macOS:
 export AO_CLI_AUTH_URL="http://<server-ip>:8787"
-npx --yes --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.7 doctor
+npx --yes --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.8 doctor
 
 # Windows PowerShell:
 $env:AO_CLI_AUTH_URL="http://<server-ip>:8787"
-npx --yes --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.7 doctor
+npx --yes --ignore-scripts --allow-git=all github:kaka2k1/agent-office-cli#v0.2.8 doctor
 ```
 - CLI sẽ yêu cầu nhập `Username` và `Password` (ẩn ký tự) **trước khi tạo venv hay cài bất kỳ gói Python nào**.
 - Sai mật khẩu hoặc tài khoản bị Admin khóa -> thoát ngay với mã lỗi `3` và không cài gì vào máy.

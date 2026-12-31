@@ -770,6 +770,8 @@ _REPL_BUILTINS = {
     "/perm <ask|accept|plan|auto>": "Đổi chế độ quyền (hoặc bấm Shift+Tab trong phiên)",
     "/sandbox <bwrap|auto|off>": "Xem hoặc đổi chế độ sandbox",
     "/web <on|off|câu hỏi>": "Bật/tắt tìm kiếm web (web_search + web_fetch) hoặc hỏi có trích nguồn",
+    "/image <mô tả>": "Vẽ ảnh bằng AI trên máy chủ và lưu vào thư mục này (/image sửa <...> để sửa ảnh vừa vẽ)",
+    "/whatsnew [all]": "Phiên bản này có gì mới và cách dùng",
     "/computer <on|off>": "Bật/tắt Computer Use & điều khiển web Playwright (mặc định tắt)",
     "/remember <ghi nhớ>": "Lưu ghi nhớ xuyên phiên vào .agent_office/memory.jsonl",
     "/memories": "Xem danh sách ghi nhớ xuyên phiên đã lưu",
@@ -1302,6 +1304,16 @@ def _apply_slash_workflow(
             f"(bug, bảo mật, hiệu năng, thiếu test) và đề xuất sửa cụ thể theo từng file/dòng.",
         )
 
+    if cmd == "/image":
+        from orchestrator.cli_picture import command
+        command(rest, Path(args.repo).resolve())
+        return (True, None)
+
+    if cmd == "/whatsnew":
+        from orchestrator.cli_whatsnew import text
+        print(text(CLI_VERSION, rest == "all"))
+        return (True, None)
+
     if cmd == "/computer":
         if rest in ("on", "off"):
             args.allow_computer = rest == "on"
@@ -1420,7 +1432,7 @@ def _print_repl_banner(args: argparse.Namespace) -> None:
             f"\x1b[1;36mAgent Office CLI v{CLI_VERSION}\x1b[0m  "
             f"\x1b[2m│ model={model} │ endpoint={ollama_url()} │ repo={repo_name} │ mode={args.mode} │ sandbox={sandbox}\x1b[0m"
         )
-        print("\x1b[2mGõ / để chọn lệnh · /model · /effort · /agent · /review · /resume · /help · /quit\x1b[0m")
+        print("\x1b[2mGõ / để chọn lệnh · /model · /effort · /agent · /review · /resume · /image · /whatsnew · /help · /quit\x1b[0m")
     else:
         print(f"Agent Office CLI v{CLI_VERSION} (model={model}, repo={repo_name}, mode={args.mode}, sandbox={sandbox})")
         print("Agent Office interactive mode. /help để xem lệnh; /clear để bắt đầu hội thoại mới; /quit để thoát.")
@@ -1974,6 +1986,17 @@ def main(argv: list[str] | None = None) -> int:
         return run_update_command(raw_argv[1:])
     if raw_argv and raw_argv[0] == "doctor":
         return run_doctor_command()
+    if raw_argv and raw_argv[0] == "whatsnew":
+        from orchestrator.cli_whatsnew import text
+        print(text(CLI_VERSION, raw_argv[1:] == ["all"]))
+        return 0
+    if raw_argv and raw_argv[0] == "image":
+        from orchestrator.cli_picture import command
+        parser = argparse.ArgumentParser(prog="agent_office_cli image", description="Vẽ ảnh bằng AI trên máy chủ Agent Office.")
+        parser.add_argument("prompt", nargs="+", help="Tả ảnh bằng tiếng Việt hoặc tiếng Anh")
+        parser.add_argument("--out", help="Tên tệp JPG để lưu (mặc định tự đặt)")
+        image_args = parser.parse_args(raw_argv[1:])
+        return command(" ".join(image_args.prompt), Path.cwd(), image_args.out)
     if raw_argv and raw_argv[0] == "scan-model":
         # scan local GGUF chat templates for hidden shell commands / forced tool calls (16/12/2026 GGUF dropper)
         from orchestrator.cli_template_guard import main as _scan_main
